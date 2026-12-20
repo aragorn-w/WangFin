@@ -1,0 +1,3 @@
+# Household details stay out of git; only this file is tracked.
+*
+!.gitignore

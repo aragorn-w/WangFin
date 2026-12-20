@@ -1,0 +1,911 @@
+[
+ {
+  "area": "seek",
+  "research": {
+   "summary": "Holding right on the remote is linear because every key-repeat event moves a fixed step. In the default (legacy) player, D-pad left/right reaches androidx.leanback 1.2.0's built-in scrub mode only once the overlay is visible and the seekbar has focus. Each down/repeat event then moves one step of skipForwardLength (in both directions), with playback paused and trickplay thumbnails shown. Releasing the key does not commit: the single seek happens only when OK is pressed (Back cancels). The media fast-forward and rewind keys add skipForwardLength or skipBackLength per event and seek once, 800 ms after the last event. In the experimental rewrite player, the Compose Seekbar issues a real ExoPlayer seek on every down/repeat event (ExoPlayer's scrubbing mode is on while the key is held), and that player shows no trickplay.\n\nThe skip lengths are stored on the server in the display preferences 'usersettings' (client 'emby'). jellyfin-web 12.4 uses the same keys, so changing them changes the web client too. Defaults are 30 s forward and 10 s back. The TV app's settings screen offers only forward, 5 to 30 s.\n\nOn the server, direct play is a plain HTTP range read of the file, so seeking is cheap. Transcode and remux go through HLS. A seek to a segment that is not yet on disk, either backward or more than 24 s ahead, kills ffmpeg and starts a new one. Many seeks per second while transcoding therefore churn ffmpeg.\n\nmaster is identical to v0.20.2 in every relevant file, and the leanback and media3 versions are unchanged. Upstream maintainers reject leanback hacks, and issue #6084 (accelerating seek) is open, so WangFin has to carry this patch itself.\n\nRecommended hook, smallest footprint, in the legacy player:\n- A WangFin-only controller class called from the top of CustomPlaybackOverlayFragment's key-intercept listener.\n- It drives the leanback scrub preview (trickplay, paused) using BetterJelly's position-injection technique.\n- Tap = 5 s, hard-coded in WangFin rather than written to the shared server preference.\n- Hold distance is computed from elapsed hold time (event time minus key-down time), not from the repeat count.\n- Exactly one commit on release through leanback's own stopSeek path.\n- A retry guard, because PlaybackController.seek() silently drops a seek while the previous one is still buffering.",
+   "versions_checked": [
+    "jellyfin/jellyfin-androidtv v0.20.2 @ 9e391bc3e624e3152799df47db252d559c738c9e",
+    "jellyfin/jellyfin-androidtv master @ ffa613c19282ebfa8fa1ee371bd467d28700eca1 (2026-12-20); compare v0.20.2...master: ahead 54, behind 13; all seek-relevant files byte-identical",
+    "jellyfin/jellyfin-androidtv v0.19.10 @ 984181a3d6ab14e9a6d2dcc850c582e1c138bd95 (BetterJelly's base)",
+    "androidx.leanback:leanback 1.2.0 sources jar (dl.google.com Maven; version pinned at gradle/libs.versions.toml:18)",
+    "androidx.media3 media3-exoplayer / media3-session / media3-extractor 1.11.1 sources jars (pinned at gradle/libs.versions.toml:20)",
+    "jellyfin/jellyfin server v12.4 @ 83d0d0e7f76e23e2e085c8ff67d28b772d35967d",
+    "jellyfin/jellyfin-web v12.4 (src/scripts/settings/userSettings.js, src/components/playbackSettings/playbackSettings.js via gh api)",
+    "onurmom365/betterjelly-androidtv v1.0.5 @ d84fd079f1c2c02c8426df380ea431260828113d",
+    "damontecres/Wholphin v1.1.2 @ c530f5c5f6092880fb21ab29b4f300a74aa66b3b",
+    "lgruen/jellyfin-androidtv branch release-vlc-seek @ 93daa8137aac68a977ab1bc07444cee0d5538c84 (via gh api compare)",
+    "AOSP android11-release: ViewConfiguration.java, InputManagerService.java, KeyEvent.java (github.com/aosp-mirror/platform_frameworks_base)",
+    "Upstream PRs/issues: #6084, #5913, #5774, #4803, #5673 (gh)",
+    "NVIDIA 'Know Your SHIELD TV Pro' support page"
+   ],
+   "findings": [
+    {
+     "claim": "The legacy (leanback) player is the default and almost certainly the one in use. In release builds the rewrite player ('New video player', preference key playback_new) is listed in settings only if that preference is already true, or in DEVELOPMENT builds.",
+     "evidence": [
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/preference/UserPreferences.kt:196 `playbackRewriteVideoEnabled = booleanPreference(\"playback_new\", false)`",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/settings/screen/playback/SettingsPlaybackPlayerScreen.kt:44-45 `val showNewPlayer = playbackRewriteVideoEnabled || BuildConfig.DEVELOPMENT`",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackLauncher.kt:60-67 (videoPlayerNew only when the preference is true)"
+     ],
+     "status": "VERIFIED",
+     "implication": "Put the WangFin seek change into the legacy path first. Which player the owner actually has selected is UNVERIFIED; check the setting on both Shields."
+    },
+    {
+     "claim": "Legacy D-pad left/right path. With the overlay hidden, the first press only reveals the overlay: CustomPlaybackOverlayFragment's intercept listener consumes it and leanback calls tickle(). Once the overlay is visible, focus defaults to the leanback progress bar, and every ACTION_DOWN, including auto-repeats, calls onForward()/onBackward(). That enters leanback scrub mode and moves exactly one entry along the seek-positions list per event. Key-up does nothing. The seek is committed only on OK (DPAD_CENTER/ENTER ACTION_UP, stopSeek(false)); BACK cancels it.",
+     "evidence": [
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/CustomPlaybackOverlayFragment.java:318 (setOnKeyInterceptListener), 474-626 (keyListener), 589-600 (DPAD_RIGHT/LEFT when !mIsVisible: setFadingEnabled(true); return true)",
+      "leanback-1.2.0 androidx/leanback/app/PlaybackSupportFragment.java:450-504 onInterceptInputEvent (DPAD keys consumed while controls hidden, tickle on ACTION_DOWN), 438-447 tickle() calls showControlsOverlay",
+      "leanback-1.2.0 androidx/leanback/widget/PlaybackTransportRowView.java:76-88 (focus defaults to R.id.playback_progress)",
+      "leanback-1.2.0 androidx/leanback/widget/PlaybackTransportRowPresenter.java:280-330 (progress-bar key listener: LEFT/RIGHT/MEDIA_REWIND/FAST_FORWARD call onBackward/onForward on ACTION_DOWN and consume both actions; CENTER/ENTER ACTION_UP calls stopSeek(false); BACK ACTION_UP calls stopSeek(cancel)), 106-168 updateProgressInSeek (one index per call), 246-260, 364-412"
+     ],
+     "status": "VERIFIED",
+     "implication": "Hold speed = step \u00d7 effective repeat rate, so it is linear. Because release does not commit, a precise stop on release needs WangFin code. Media-key and live-TV handling are separate paths."
+    },
+    {
+     "claim": "Where the legacy scrub steps and thumbnails come from: LeanbackOverlayFragment installs CustomSeekProvider (whenever canSeek, i.e. anything except live TV) with skipForwardLength. Its positions form a grid spaced skipForwardLength apart and anchored at the current position, and the same grid is used for both directions, so skipBackLength is ignored when scrubbing. Trickplay thumbnails are always requested when the item has trickplay data: v0.20.2 has no trickplay preference, while v0.19.10 had trickPlayEnabled defaulting to false. Leanback pauses playback when scrubbing starts and resumes it when the seek is committed.",
+     "evidence": [
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/overlay/LeanbackOverlayFragment.java:96-109 (setSeekProvider(new CustomSeekProvider(..., skipForwardLength)) when canSeek)",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/overlay/CustomSeekProvider.kt:36-67 (grid currentPos % forwardTime ... duration), 69-132 (trickplay tile URL + SubsetTransformation, Size.ORIGINAL)",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackController.java:223-225 canSeek() = !isLiveTv",
+      "jf-v0.19.10:app/src/main/java/org/jellyfin/androidtv/preference/UserPreferences.kt:249 trickPlayEnabled default false (absent in v0.20.2 preference package)",
+      "leanback-1.2.0 androidx/leanback/media/PlaybackTransportControlGlue.java:349-391 (onSeekStarted pause(); onSeekFinished seekTo(mLastUserPosition) then play() if it was playing)"
+     ],
+     "status": "VERIFIED",
+     "implication": "Trickplay preview is already wired into the legacy scrub UI and can be reused for an accelerating preview. A 5 s tap via the setting alone would also make holding 3x slower than at 15 s, so configuration cannot satisfy both wishes."
+    },
+    {
+     "claim": "While scrubbing, the legacy player issues no player or server seek per step. Because a seek provider is installed, SeekUiClient.onSeekPositionChanged only records mLastUserPosition and updates the row. Exactly one seekTo happens when the scrub is committed, and none if it is cancelled. The glue also stops progress updates from overwriting the scrub position.",
+     "evidence": [
+      "leanback-1.2.0 androidx/leanback/media/PlaybackTransportControlGlue.java:362-372 (mSeekProvider == null ? mPlayerAdapter.seekTo(pos) : mLastUserPosition = pos), 374-391, 193-197 (onUpdateProgress gated by mIsSeek)",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/overlay/VideoPlayerAdapter.java:50-54 (seekTo -> playbackController.seek)"
+     ],
+     "status": "VERIFIED",
+     "implication": "Leanback scrub mode already gives 'preview first, single seek on commit'. WangFin should reuse it and add only acceleration and auto-commit on release."
+    },
+    {
+     "claim": "Legacy media keys. MEDIA_FAST_FORWARD/REWIND (and gamepad R1/R2 and L1/L2) are handled by the intercept listener on every ACTION_DOWN, repeats included, through PlaybackController.fastForward()/rewind(). skip() adds skipForwardLength or skipBackLength to a pending target (currentSkipPos), restarts an 800 ms timer, and then issues a single seek(). The SHIELD 2019 remote has dedicated fast-forward, rewind and play/pause buttons. There is also an ACTION_UP fallback in onKey that calls fastForward()/rewind() when the event was not consumed in the view hierarchy.",
+     "evidence": [
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/CustomPlaybackOverlayFragment.java:574-587 (ACTION_DOWN FF/RW -> fastForward()/rewind()), 440-459 (ACTION_UP fallback, reached via MainActivity key forwarding)",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/browsing/MainActivity.kt:119-138",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackController.java:957-965, 1061-1081 (skip(): accumulate currentSkipPos, postDelayed(skipRunnable, 800))",
+      "https://www.nvidia.com/en-gb/shield/support/shield-tv-pro/know-your-shield-tv-pro (Fast-Forward, Rewind, Play/Pause buttons listed)"
+     ],
+     "status": "VERIFIED",
+     "implication": "PlaybackController.skip() already implements 'accumulate, then seek once', which is a cheap alternative hook. Whether one fast-forward tap with the overlay hidden can count twice (DOWN via the intercept and UP via the fallback) is UNVERIFIED; test on the device."
+    },
+    {
+     "claim": "Skip-length preferences: skipBackLength defaults to 10000 ms and skipForwardLength to 30000 ms. They live in UserSettingPreferences, which is server-side DisplayPreferences id 'usersettings', client 'emby'. The TV app exposes only skipForwardLength (5\u201330 s in 5 s steps). jellyfin-web v12.4 stores the same two keys in the same display preferences and offers 5, 10, 15, 20, 25 and 30 s for both. The rewrite player also reads these values.",
+     "evidence": [
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/preference/UserSettingPreferences.kt:9-18",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/preference/store/DisplayPreferencesStore.kt:32-36, 62-68",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/settings/screen/playback/SettingsPlaybackAdvancedScreen.kt:76-110 (RangeControl min 5000, max 30000, step 5000; no skipBack UI)",
+      "jellyfin-web@v12.4:src/scripts/settings/userSettings.js:13-15 (DISPLAY_PREFERENCES_ID='usersettings', CLIENT_ID='emby'), 400-419",
+      "jellyfin-web@v12.4:src/components/playbackSettings/playbackSettings.js:27-38, 291-297, 339-340",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/di/PlaybackModule.kt:100-101"
+     ],
+     "status": "VERIFIED",
+     "implication": "Hard-code the 5 s tap in WangFin code instead of changing skipForwardLength, which would also change jellyfin-web. Defaults changed in WangFin do not override values already stored on the server."
+    },
+    {
+     "claim": "How the legacy player executes a seek. PlaybackController.seek() calls ExoPlayer seekTo(pos) and then play() when VideoManager.isSeekable(); otherwise it rebuilds the stream through the server (changeVideoStream with startTicks). VideoManager never calls setSeekParameters, so media3's default SeekParameters.EXACT applies. If a previous seek has not finished (wasSeeking, which is cleared only by the 500 ms progress loop once ExoPlayer.isPlaying() is true, i.e. not while buffering), a new seek() is silently dropped and playback resumes at the old position.",
+     "evidence": [
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackController.java:971-1059 (seek), 980-989 (wasSeeking guard), 374-402 (refreshCurrentPosition clears wasSeeking only when isPlaying()), 253-256",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/VideoManager.java:328-330 (isPlaying = mExoPlayer.isPlaying()), 364-380 (isSeekable/seekTo; no SeekParameters), 659-670 (500 ms progress loop)",
+      "media3-exoplayer-1.11.1 androidx/media3/exoplayer/SeekParameters.java:43-56 (DEFAULT = EXACT)",
+      "media3-extractor-1.11.1 androidx/media3/extractor/mkv/MatroskaExtractor.java:2296-2310 (MKV without a locatable Cues element -> SeekMap.Unseekable)"
+     ],
+     "status": "VERIFIED",
+     "implication": "Two commits in quick succession, or a commit during post-seek buffering (common on transcodes), lose the second target. WangFin must commit once per gesture and retry or defer a commit while a seek is still in progress, or the 'precise stop' guarantee fails. MKVs that ExoPlayer cannot seek go through the server rebuild path on every seek."
+    },
+    {
+     "claim": "Rewrite player. With the overlay hidden, PlayerOverlayLayout turns the first non-system key into 'show overlay', and focus goes to Play/Pause. On the focused Seekbar, every KeyDown including repeats adds a fixed skipForwardLength or skipBackLength and immediately calls onSeek, i.e. PlayerState.seek and then ExoPlayer seekTo: one real seek per key event. ExoPlayer scrubbing mode is switched on at key-down and off 300 ms after key-up. There is no trickplay anywhere in the rewrite UI. Media FF/RW keys are system keys (KeyEvent.isSystemKey) and pass through to the MediaSession (MediaSessionPlayer.handleSeek calls state.seek, with seek increments taken from the skip preferences).",
+     "evidence": [
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/player/base/PlayerOverlayLayout.kt:55-71",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/player/video/VideoPlayerControls.kt:66-68, 80-85, 104-119 (focus requested on Play/Pause)",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/base/Seekbar.kt:112-146 (onSeek(newProgress) per KeyDown; delay(300) then onScrubbing(false))",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/player/base/PlayerSeekbar.kt:31-41",
+      "jf-v0.20.2:playback/core/src/main/kotlin/PlayerState.kt:138-158; playback/media3/exoplayer/src/main/kotlin/ExoPlayerBackend.kt:312-322 (isScrubbingModeEnabled)",
+      "jf-v0.20.2:playback/media3/session/src/main/kotlin/MediaSessionPlayer.kt:133-134, 155-177",
+      "AOSP android11-release core/java/android/view/KeyEvent.java:1935-1965 (MEDIA_FAST_FORWARD/REWIND are system keys)",
+      "grep: the only trickplay consumer in v0.20.2 app/playback sources is ui/playback/overlay/CustomSeekProvider.kt"
+     ],
+     "status": "VERIFIED",
+     "implication": "The rewrite player has the riskiest pattern for transcodes (many seeks per second). PlayerSeekbar is shared with audio now-playing and the screensaver, so any rewrite-player fix must be a WangFin composable used only at VideoPlayerControls.kt:80. The exact MediaSession routing of held media keys there is INFERRED (not traced end-to-end)."
+    },
+    {
+     "claim": "ExoPlayer scrubbing mode in media3 1.11.1: audio and metadata tracks are disabled, seeks are exact by default, and seeks are coalesced. While one seek is pending, a newer request replaces the queued one and intermediate requests are dropped. Every seek that does execute still loads data at the new position.",
+     "evidence": [
+      "media3-exoplayer-1.11.1 androidx/media3/exoplayer/ExoPlayer.java:1735-1747",
+      "media3-exoplayer-1.11.1 androidx/media3/exoplayer/ScrubbingModeParameters.java:82-128 (defaults: disabled TRACK_TYPE_AUDIO+METADATA; fractional tolerance null => exact)",
+      "media3-exoplayer-1.11.1 androidx/media3/exoplayer/ExoPlayerImplInternal.java:1678-1686 (queuedSeekWhileScrubbing, droppedSeeksWhileScrubbing)"
+     ],
+     "status": "VERIFIED",
+     "implication": "Coalescing limits the damage but does not remove per-step network or server work. Previewing with trickplay and seeking once is still the safer design."
+    },
+    {
+     "claim": "Server cost per seek on stock Jellyfin 12.4. Direct play (static=true) is served as a PhysicalFileResult with range processing, so a seek is just a new HTTP range request with no ffmpeg. Transcode and direct-stream remux use HLS through transcodingUrl. In GetDynamicSegment, if the requested segment file does not exist and it is backward or more than 24/SegmentLength segments ahead of the current transcode position, the server kills the device/play-session transcoding jobs and starts a new ffmpeg at that segment. SegmentLength is 3 s, or 6 s when the video is stream-copied, unless the request sets it.",
+     "evidence": [
+      "jellyfin@v12.4:Jellyfin.Api/Controllers/VideosController.cs:467-480 -> Jellyfin.Api/Helpers/FileStreamResponseHelpers.cs:105-110 (EnableRangeProcessing = true)",
+      "jellyfin@v12.4:Jellyfin.Api/Controllers/DynamicHlsController.cs:1427-1530 (1471-1494 restart conditions; 1496-1519 KillTranscodingJobs + StartFfMpeg)",
+      "jellyfin@v12.4:MediaBrowser.Controller/Streaming/StreamState.cs:74-104",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackManager.kt:36-58 (direct play static=true; direct stream/transcode use transcodingUrl); app/src/main/java/org/jellyfin/androidtv/util/profile/deviceProfile.kt:199-228 (HLS transcoding profiles)"
+     ],
+     "status": "VERIFIED",
+     "implication": "Per-step seeks on a transcode mean repeated ffmpeg kill/restart: stalls and a higher error risk, the owner's top anti-goal. One seek per gesture keeps this to at most one restart."
+    },
+    {
+     "claim": "Repeat cadence. AOSP Android 11 synthesizes key repeats after the long-press timeout (400 ms default) and then every 50 ms (20 events/s). The SHIELD's real cadence is UNVERIFIED. The owner's report (15 s taps, about 3 minutes to cross a movie) implies an effective rate of roughly 2\u20133 events/s, far below the nominal 20/s. Wholphin's source also notes that repeat cadence varies by device.",
+     "evidence": [
+      "AOSP android11-release core/java/android/view/ViewConfiguration.java:78 (DEFAULT_LONG_PRESS_TIMEOUT=400), 89 (KEY_REPEAT_DELAY=50), 615-624",
+      "AOSP android11-release services/core/java/com/android/server/input/InputManagerService.java:2099-2106 (dispatcher uses those ViewConfiguration values)",
+      "Wholphin@v1.1.2:app/src/main/java/com/github/damontecres/wholphin/ui/playback/SeekAcceleration.kt:15 comment 'Repeat cadence varies by device'",
+      "Arithmetic: 7200 s / 15 s per step / 180 s \u2248 2.7 events/s (INFERRED from the owner's description)"
+     ],
+     "status": "INFERRED",
+     "implication": "Base acceleration on elapsed hold time (KeyEvent.getEventTime() - getDownTime()), not on repeatCount, so it does not depend on cadence. Optionally animate the preview from a timer while the key is down. Measure the real cadence on the Shield with a debug log."
+    },
+    {
+     "claim": "Prior art: BetterJelly v1.0.5 (onurmom365/betterjelly-androidtv, GPL-2.0; README says GPL-2.0-or-later, based on upstream v0.19.10). It reuses leanback's scrub UI and trickplay. It adds DpadSeekKeyHandler (gesture tracking by downTime/repeatCount, and never takes over a hold that started on other controls), DpadSeekNavigator (a 5 s / gcd position grid; tap = 5 s; a held repeat moves skipForward/skipBackLength, i.e. linear, NOT accelerating; 'positionBeforeStep' sets the controls-row position to the target's neighbour so leanback's single native step lands on the target), and DpadSeekCommitter (auto-commit 1500 ms after a tap or 250 ms after a hold). It commits by sending a synthesized DPAD_CENTER ACTION_UP to leanback's progress bar, so the normal stopSeek path runs and exactly one seek is issued. Upstream files touched: CustomPlaybackOverlayFragment (intercept hook), CustomPlaybackTransportControlGlue (preview/finish methods, about 90 lines), CustomSeekProvider (position override). It also changes unrelated OK/play-pause behaviour. Unit tests are included.",
+     "evidence": [
+      "betterjelly@d84fd079:README.md:11 (feature line), :39 (base v0.19.10, GPL-2.0-or-later); gh api license GPL-2.0",
+      "betterjelly@d84fd079:app/src/main/java/org/jellyfin/androidtv/ui/playback/DpadSeekKeyHandler.java:1-47",
+      "betterjelly@d84fd079:app/src/main/java/org/jellyfin/androidtv/ui/playback/overlay/DpadSeekNavigator.java:1-51 (TAP_STEP_MS=5000 at :7; positionBeforeStep :33-41)",
+      "betterjelly@d84fd079:app/src/main/java/org/jellyfin/androidtv/ui/playback/overlay/DpadSeekCommitter.java:5-6 (1500/250 ms)",
+      "betterjelly@d84fd079:app/src/main/java/org/jellyfin/androidtv/ui/playback/overlay/CustomPlaybackTransportControlGlue.java:418-492 (previewDpadSeek, finishDpadSeek, completeDpadSeek dispatches the synthesized finish key to progressBar)",
+      "betterjelly@d84fd079:app/src/main/java/org/jellyfin/androidtv/ui/playback/CustomPlaybackOverlayFragment.java:536-566 (hook at top of keyListener; allowDpadSeek requires canSeek, overlay hidden or progress bar focused, no guide/popup/skip overlay)",
+      "betterjelly@d84fd079:app/src/main/java/org/jellyfin/androidtv/ui/playback/overlay/CustomSeekProvider.kt:34-53",
+      "betterjelly@d84fd079:app/src/test/kotlin/ui/playback/{DpadSeekKeyHandlerTests,overlay/DpadSeekNavigatorTests,overlay/DpadSeekCommitterTests}.kt",
+      "Neighbour trick validity: leanback-1.2.0 PlaybackTransportRowPresenter.java:106-108 (step computed from mCurrentTimeInMs), 495-499 (setCurrentPosition updates mCurrentTimeInMs even while in seek)"
+     ],
+     "status": "VERIFIED",
+     "implication": "This is the closest template for WangFin, and its GPL-2.0 licence matches upstream (GPL-2.0), so code reuse with notices is compatible. Its CustomSeekProvider changes target v0.19.10, whose position grid differs from v0.20.2's anchored grid, so a port needs adaptation. Replace its linear held step with a time-based acceleration curve. Its Shield-tested claims are UNVERIFIED by me."
+    },
+    {
+     "claim": "Prior art: Wholphin v1.1.2 (damontecres/Wholphin, GPL-2.0, a separate Compose/Media3 client, not a jellyfin-androidtv fork) has true acceleration. After 8 repeats, calculateSeekAccelerationMultiplier(repeatCount/3, duration) multiplies the skip step by tiers of x1 to x10 depending on title length. In D-pad seek mode SEEKBAR_TRICKPLAY it accumulates a preview position, shows a trickplay overlay, and sends the position through a CONFLATED channel debounced 750 ms, giving one player.seekTo. In the default mode SEEKBAR_MINIMAL it calls player.seekTo on every accelerated repeat.",
+     "evidence": [
+      "Wholphin@c530f5c5:app/src/main/java/com/github/damontecres/wholphin/ui/playback/SeekAcceleration.kt:3-52",
+      "Wholphin@c530f5c5:app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackKeyHandler.kt:129-199",
+      "Wholphin@c530f5c5:app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackPage.kt:230-246, 399 (DpadSeekOverlay)",
+      "Wholphin@c530f5c5:app/src/main/java/com/github/damontecres/wholphin/ui/playback/overlay/SeekBarState.kt:39-53 (debounce 750L -> seekTo)",
+      "Wholphin@c530f5c5:app/src/main/java/com/github/damontecres/wholphin/preferences/AppPreference.kt:729-739 (default SEEKBAR_MINIMAL)",
+      "Wholphin@c530f5c5:app/src/main/java/com/github/damontecres/wholphin/ui/Extensions.kt:256-261"
+     ],
+     "status": "VERIFIED",
+     "implication": "A useful reference for the shape of the curve and for 'preview + debounced single seek'. Its acceleration is based on repeatCount, which is sensitive to cadence. Its code is not drop-in for the leanback player."
+    },
+    {
+     "claim": "Prior art: lgruen/jellyfin-androidtv branch release-vlc-seek (a GPL-2.0 fork). Tap calls fastForward()/rewind(); hold reveals leanback's native scrub. According to its commit message, synthesizing OK followed by BACK on release was flaky ('BACK often raced ahead of OK and cancelled the seek'). The final version reads the controls row position and calls PlaybackController.seek() directly, which bypasses leanback's stopSeek/onSeekFinished.",
+     "evidence": [
+      "gh api repos/jellyfin/jellyfin-androidtv/compare/master...lgruen:jellyfin-androidtv:release-vlc-seek (commit 93daa8137a message; CustomPlaybackOverlayFragment.java +156 -8, plus ScrubPreviewView.kt and TrickplayScrubLoader.kt)",
+      "https://github.com/jellyfin/jellyfin-androidtv/pull/4803 (lgruen comment 2026-06-28)",
+      "leanback-1.2.0 PlaybackSupportFragment.java:1171-1187 (seek mode is cleared only by setSeekMode via onSeekFinished; hideControlsOverlay does not touch it)"
+     ],
+     "status": "INFERRED",
+     "implication": "Commit through leanback's own stopSeek(false), i.e. a synthesized DPAD_CENTER ACTION_UP only, never followed by BACK, as BetterJelly does. Bypassing stopSeek most likely leaves leanback's mInSeek/mIsSeek set (INFERRED from the leanback source, not device-tested)."
+    },
+    {
+     "claim": "Upstream will not take this. A maintainer requested changes on PR #5913 (Kodi-style smart skipping) with 'We do not accept changes that hack into the leanback UI', and suggested on PR #4803 replacing the whole seekbar UI rather than hacking leanback. PR #5673 was closed because the current player uses only the forward duration ('not our code'). Issue #6084 (accelerating seek) is open with no response.",
+     "evidence": [
+      "https://github.com/jellyfin/jellyfin-androidtv/pull/5913 (review by nielsvanvelzen: CHANGES_REQUESTED)",
+      "https://github.com/jellyfin/jellyfin-androidtv/pull/4803 (review; closed as stale 2026-08-04)",
+      "https://github.com/jellyfin/jellyfin-androidtv/pull/5673 (closed as invalid)",
+      "https://github.com/jellyfin/jellyfin-androidtv/issues/6084 (opened 2026-12-15)",
+      "https://github.com/jellyfin/jellyfin-androidtv/pull/5774 (open: relative D-pad skip mode for the legacy player)"
+     ],
+     "status": "VERIFIED",
+     "implication": "WangFin must carry the patch indefinitely, so it should live in new files with only small hooks into upstream files. If upstream makes the rewrite player the default, the legacy hook will stop mattering (INFERRED)."
+    },
+    {
+     "claim": "Trickplay granularity. Server defaults are a 10 s interval, 320 px width and 10x10 tiles, so one tile sheet covers 1000 s. CustomSeekProvider requests every thumbnail at Size.ORIGINAL and crops it with SubsetTransformation. A fast scrub therefore requests new thumbnails on every step: leanback requests the newly exposed thumbs, or the whole window after a jump larger than the window.",
+     "evidence": [
+      "jellyfin@v12.4:MediaBrowser.Model/Configuration/TrickplayOptions.cs:40-55",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/overlay/CustomSeekProvider.kt:83-131",
+      "leanback-1.2.0 PlaybackTransportRowPresenter.java:170-231 (updateThumbsInSeek)"
+     ],
+     "status": "INFERRED",
+     "implication": "With 5 s steps, consecutive taps can show the same thumbnail. During fast accelerated movement, throttle thumbnail requests (for example to about 10 Hz, or the centre thumb only) to keep the UI thread responsive. The per-request decode cost is UNVERIFIED (not profiled)."
+    },
+    {
+     "claim": "Recommended WangFin design, fewest upstream edits, legacy player:\n(1) A new WangFin-only class, for example ui/playback/wangfin/AcceleratingSeek: pure logic plus unit tests.\n(2) A hook of a few lines at the top of CustomPlaybackOverlayFragment.keyListener.onKey (line 476). For DPAD_LEFT/RIGHT, and optionally MEDIA_FAST_FORWARD/REWIND, it delegates when canSeek, no guide, popup or skip overlay is showing, and either the overlay is hidden or the progress bar has focus. Holds that begin elsewhere (repeatCount>0 on first sight) are passed through.\n(3) A small exposure of the progress-bar view in CustomPlaybackTransportControlGlue.onBindRowViewHolder.\n(4) A positions override in CustomSeekProvider: a fixed 5 s grid, 1440 entries for 2 h.\nBehaviour:\n- A tap (released before the first repeat) moves the preview \u00b15 s.\n- A hold computes target = anchor \u00b1 d(t), where t = eventTime \u2212 downTime, snapped to the grid. Example cubic curve d(t) = 5 s + D\u00b7((t\u22120.4)/4.6)^3 with D = 7200 s gives about 21 s at 1 s, 5 min at 2 s, 22 min at 3 s, 58 min at 4 s and 2 h at 5 s.\n- Each step injects the neighbour position and dispatches the key to leanback (BetterJelly technique), so leanback stays paused with trickplay showing and issues no seeks.\n- On release of a hold, commit at once via a synthesized DPAD_CENTER ACTION_UP to the progress bar. After taps, use a short quiet window (about 0.8\u20131.5 s) so taps stack into one commit.\n- BACK cancels with no seek.\n- Defer or retry the commit if PlaybackController is still inside a previous seek (the wasSeeking drop).\n- Commit the last previewed position, not one recomputed from key-up time.\nRewrite player: either leave it untouched, or swap only VideoPlayerControls.kt:80 to a WangFin seekbar that previews and calls seek once on release (it has no trickplay).",
+     "evidence": [
+      "Hook points: jf-v0.20.2 CustomPlaybackOverlayFragment.java:474-626; CustomPlaybackTransportControlGlue.java:173-183; CustomSeekProvider.kt:36-67; PlaybackController.java:980-989",
+      "Single-commit mechanism: leanback-1.2.0 PlaybackTransportRowPresenter.java:304-312 and PlaybackTransportControlGlue.java:374-391",
+      "Pattern validated in source (not on device by me): betterjelly@d84fd079 files cited above",
+      "Curve values computed locally (d(1)=21.0 s, d(2)=308 s, d(3)=1305 s, d(4)=3456 s, d(5)=7205 s)"
+     ],
+     "status": "INFERRED",
+     "implication": "The estimated diff to upstream files is roughly 20\u201340 changed lines in 3\u20134 files, plus 1\u20133 new files, which should rebase cleanly across release-X.Y.z tags as long as leanback stays 1.2.x. The design relies on leanback 1.2.0's internal stepping from mCurrentTimeInMs; re-check it on any leanback bump (1.3.0-alpha02 exists on Maven)."
+    }
+   ],
+   "open_questions": [
+    "Which player do the Shields actually use (playback_new on or off)? Check the owner's setting on both boxes. A release build hides the rewrite option unless it is already enabled.",
+    "What is the real key-repeat cadence on a SHIELD 2019 remote, and is the leanback scrub UI thread (trickplay decode) throttling it? Log KeyEvent repeatCount and eventTime \u2212 downTime in a debug build to confirm the inferred ~2\u20133 events/s.",
+    "With the overlay hidden in the legacy player, can a single tap of the hardware FF/RW key apply two skips (ACTION_DOWN through the intercept, ACTION_UP through the MainActivity \u2192 onKey fallback)? Needs a device test.",
+    "Should the 5 s tap be hard-coded in WangFin (recommended) or set via skipForwardLength? The latter also changes jellyfin-web's skip length, because both share server DisplayPreferences 'usersettings'/'emby'.",
+    "Should the hold curve be absolute (about 5 s to cross 2 h whatever the title length) or scaled by duration (Wholphin-style), so episodes keep finer control?",
+    "BetterJelly's 'Shield playback is verified' claims and its tap and hold quiet periods (1500/250 ms) were not tested on hardware by me. Its auto-commit via a synthesized DPAD_CENTER is source-verified only.",
+    "Does the leanback 1.2.0 neighbour-injection trick behave identically on leanback 1.3.0 if upstream bumps it? Re-verify PlaybackTransportRowPresenter.updateProgressInSeek on every leanback update.",
+    "In the rewrite player, are held media FF/RW keys (system keys routed through the Media3 MediaSession) applied per repeat or only once? MediaSessionImpl's repeat handling depends on the controller path and was not traced end-to-end."
+   ]
+  },
+  "verify": {
+   "verdicts": [
+    {
+     "index": 0,
+     "verdict": "confirmed",
+     "correction": "Accurate. One omission: PlaybackLauncher checks useExternalPlayer before playback_new. If an external player is configured, neither internal player's seek code runs. Release builds hard-code DEVELOPMENT=false. Debug builds set it only when versionCode < 100. Which player the owner actually has selected remains UNVERIFIED.",
+     "evidence": [
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/preference/UserPreferences.kt:196",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/settings/screen/playback/SettingsPlaybackPlayerScreen.kt:44-45, 79-100 (the 'New video player' entry is shown only if showNewPlayer)",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackLauncher.kt:60-67 (useExternalPlayer is checked first, then playbackRewriteVideoEnabled)",
+      "jf-v0.20.2:app/build.gradle.kts:68, 85 (DEVELOPMENT false in release; versionCode<100 in debug)"
+     ]
+    },
+    {
+     "index": 1,
+     "verdict": "confirmed",
+     "correction": "Correct as stated. Nuances: (a) PlaybackTransportRowView.onRequestFocusInDescendants first re-focuses whatever child had focus before and falls back to the progress bar only after that. If the user had moved focus to a control button, LEFT/RIGHT then moves between buttons through the JF glue's moveFocus fallback, and no scrub happens. (b) mIsVisible and leanback's mControlVisible are both set synchronously inside tickle()->showControlsOverlay. So in a hold that starts with the overlay hidden, the first ACTION_DOWN only reveals the overlay and every later auto-repeat goes straight to the progress bar. (c) tickle() requires mShowOrHideControlsOverlayOnUserInteraction, which defaults to true and is never changed by JF.",
+     "evidence": [
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/CustomPlaybackOverlayFragment.java:318, 474-626, 589-600",
+      "leanback-1.2.0 androidx/leanback/app/PlaybackSupportFragment.java:438-447, 450-504, 242 (flag default true), 714-734 (mControlVisible set synchronously)",
+      "jf-v0.20.2 CustomPlaybackOverlayFragment.java:717-731 (show()/hide() set mIsVisible synchronously)",
+      "leanback-1.2.0 androidx/leanback/widget/PlaybackTransportRowView.java:76-88 (existing focus is restored first, then the progress bar)",
+      "leanback-1.2.0 androidx/leanback/widget/PlaybackTransportRowPresenter.java:106-168, 280-330, 364-412",
+      "jf-v0.20.2 app/src/main/java/org/jellyfin/androidtv/ui/playback/overlay/CustomPlaybackTransportControlGlue.java:374-424 (moveFocus fallback for unhandled DPAD keys)"
+     ]
+    },
+    {
+     "index": 2,
+     "verdict": "confirmed",
+     "correction": "Correct. Additions: (a) skipForwardLength is read only in mediaInfoChanged(), so a changed setting applies from the next item. (b) getThumbnail uses the item's first trickplay resolution (values.firstOrNull()), which is not necessarily 320 px if several exist. (c) The grid is anchored at PlaybackController.getCurrentPosition() at seek start, but leanback steps from the row's mCurrentTimeInMs, the last progress update. If that value is off-grid, the first step lands on the next grid point, which can be less than one full step away. (d) Confirmed: v0.20.2 has no trickplay preference, and v0.19.10 had trick_play_enabled defaulting to false.",
+     "evidence": [
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/overlay/LeanbackOverlayFragment.java:98-109",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/overlay/CustomSeekProvider.kt:36-67, 80-81, 104-131",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackController.java:223-225",
+      "jf-v0.19.10:app/src/main/java/org/jellyfin/androidtv/preference/UserPreferences.kt:247-249 (fetched via gh api contents?ref=v0.19.10)",
+      "grep: the only trickplay hits in jf-v0.20.2 app/src/main are CustomSeekProvider.kt and ItemRepository.kt; none are in preference/",
+      "leanback-1.2.0 androidx/leanback/widget/PlaybackTransportRowPresenter.java:106-108 (pos = mCurrentTimeInMs)",
+      "leanback-1.2.0 androidx/leanback/media/PlaybackTransportControlGlue.java:348-391"
+     ]
+    },
+    {
+     "index": 3,
+     "verdict": "confirmed",
+     "correction": "Correct. JF's periodic position updates go through VideoPlayerAdapter.updateCurrentPosition -> callback.onCurrentPositionChanged -> glue.onUpdateProgress, which is gated by mIsSeek. Nothing in JF writes the controls row position directly while a seek is in progress. Cancel issues no seek, because mPositionBeforeSeek is -1 when a seek provider is set.",
+     "evidence": [
+      "leanback-1.2.0 androidx/leanback/media/PlaybackTransportControlGlue.java:193-197, 348-391",
+      "leanback-1.2.0 androidx/leanback/media/PlaybackBaseControlGlue.java:147-150, 442-446",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/overlay/VideoPlayerAdapter.java:50-54, 90-93",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/CustomPlaybackOverlayFragment.java:1220-1222"
+     ]
+    },
+    {
+     "index": 4,
+     "verdict": "confirmed",
+     "correction": "Correct. Additional facts: (a) skip() does nothing unless (isPlaying()||isPaused()) && spinnerOff && position>0. While ExoPlayer is buffering in the PLAYING state, both isPlaying() and isPaused() are false, so FF/RW presses are silently ignored, which is common right after a transcode seek. (b) If skipRunnable fires while the player is buffering, it returns before resetting currentSkipPos. The stale non-zero currentSkipPos then pins refreshCurrentPosition to mSeekPosition, and the next skip accumulates from the stale target (pre-existing; device behaviour UNVERIFIED). (c) The legacy on-screen Rewind/FastForward buttons, added when canSeek, also go to PlaybackController.skip(). The possible DOWN-plus-UP double count remains UNVERIFIED. When the progress bar has focus, it consumes MEDIA_FAST_FORWARD ACTION_UP, so the fallback would only fire if focus is somewhere else.",
+     "evidence": [
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/CustomPlaybackOverlayFragment.java:574-587, 408-461 (ACTION_UP branch at 422-459)",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/browsing/MainActivity.kt:119-138",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackController.java:957-965, 1062-1081 (guard at 1071; skipRunnable early return at 1064 skips the currentSkipPos=0 at 1067), 381-383",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/overlay/CustomPlaybackTransportControlGlue.java:241-244; overlay/action/FastForwardAction.kt; VideoPlayerAdapter.java:38-48",
+      "leanback-1.2.0 PlaybackTransportRowPresenter.java:299-304 (progress bar consumes both actions of FF/RW)",
+      "https://www.nvidia.com/en-gb/shield/support/shield-tv-pro/know-your-shield-tv-pro (Fast-Forward, Play/Pause and Rewind buttons listed)"
+     ]
+    },
+    {
+     "index": 5,
+     "verdict": "confirmed",
+     "correction": "Correct. jellyfin-web's userSettings.set/get read and write displayPrefs.CustomPrefs on the server, unless enableOnServer===false, which these setters do not pass. So the value is per user and shared by both Shields and the web client. The TV slider limits the UI to 5-30 s, but a value stored by another client is used as-is.",
+     "evidence": [
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/preference/UserSettingPreferences.kt:9-18",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/preference/store/DisplayPreferencesStore.kt:28-45, 59-68",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/settings/screen/playback/SettingsPlaybackAdvancedScreen.kt:76-110",
+      "jellyfin-web@v12.4:src/scripts/settings/userSettings.js:13-15, 105-134, 400-419",
+      "jellyfin-web@v12.4:src/components/playbackSettings/playbackSettings.js:27-38, 291-297, 339-340",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/di/PlaybackModule.kt:100-101"
+     ]
+    },
+    {
+     "index": 6,
+     "verdict": "partly-wrong",
+     "correction": "The core is right: a seek goes to ExoPlayer.seekTo when the stream is seekable and to changeVideoStream otherwise, no SeekParameters are set (so EXACT applies), and a seek issued while wasSeeking is true is dropped. Two details are wrong. (1) wasSeeking is not cleared 'only by the 500 ms progress loop'. It is cleared in refreshCurrentPosition(), which runs from the 500 ms onProgress loop and also from the report loop, the pause-report loop, skip(), stop(), refreshStream(), getTimeShiftedProgress() and the drop branch itself. clearPlaybackSessionOptions() on stop also clears it. The real condition is that it clears only when PlaybackController.isPlaying() is true (state PLAYING and ExoPlayer.isPlaying()) or the session is reset. (2) The drop branch calls play(mCurrentPosition) only when the controller is PAUSED, which is the case after a leanback scrub. If playing, it simply returns. Playback continues wherever ExoPlayer already is, i.e. the previous seek's target. Also: seek() always calls mVideoManager.play() afterwards, even if the user was paused before scrubbing. For non-direct-play streams, changeVideoStream first calls stopEncodingProcess on the server. For DIRECT PLAY, the rebuilt URL is static=true with no start offset, so it is UNVERIFIED that an unseekable direct-play MKV resumes at the target rather than at 0.",
+     "evidence": [
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackController.java:374-402, 921-928 (clearPlaybackSessionOptions resets wasSeeking), 971-1059 (981-989 drop branch; 1050-1057 unconditional mVideoManager.play()), 1108, 1121, 1152, 1299 (other refreshCurrentPosition callers)",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/VideoManager.java:328-330, 364-380, 659-670",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackManager.kt:36-49 (direct play static=true, no start ticks), 76-93 (stopEncodingProcess for non-direct-play)",
+      "grep: no SeekParameters/setSeekParameters anywhere in jf-v0.20.2 app/ or playback/",
+      "media3-exoplayer-1.11.1 androidx/media3/exoplayer/SeekParameters.java:43-56",
+      "media3-extractor-1.11.1 androidx/media3/extractor/mkv/MatroskaExtractor.java:2298-2310"
+     ]
+    },
+    {
+     "index": 7,
+     "verdict": "confirmed",
+     "correction": "Correct. Missing nuances: (a) Focus is requested on Play/Pause, and that row also holds the Rewind and FastForward buttons. So with default focus, LEFT/RIGHT moves between buttons and does not seek. The user must press DOWN to the Seekbar. The Rewind/FF buttons call state.rewind()/fastForward(), one immediate relative seek per click. (b) ExoPlayerBackend.seekTo only logs a warning for an unseekable item and still calls exoPlayer.seekTo. Unlike the legacy player, there is no server rebuild fallback. (c) Scrubbing mode also suppresses playback (PLAYBACK_SUPPRESSION_REASON_SCRUBBING) until 300 ms after key-up. KeyEvent.isSystemKey is confirmed for MEDIA_FAST_FORWARD/REWIND in android11-release. The end-to-end MediaSession routing remains INFERRED, as the claim says.",
+     "evidence": [
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/player/base/PlayerOverlayLayout.kt:55-71",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/player/video/VideoPlayerControls.kt:60-85, 104-119, 147, 159",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/base/Seekbar.kt:112-146",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/player/base/PlayerSeekbar.kt:31-41; usages at AudioNowPlayingFragmentHelper.kt:57, DreamContentNowPlaying.kt:147, VideoPlayerControls.kt:80",
+      "jf-v0.20.2:playback/core/src/main/kotlin/PlayerState.kt:138-158",
+      "jf-v0.20.2:playback/media3/exoplayer/src/main/kotlin/ExoPlayerBackend.kt:312-322",
+      "jf-v0.20.2:playback/media3/session/src/main/kotlin/MediaSessionPlayer.kt:133-134, 155-177",
+      "AOSP android11-release core/java/android/view/KeyEvent.java:1935-1965",
+      "media3-exoplayer-1.11.1 ExoPlayer.java:1735-1747 (scrubbing suppresses playback)"
+     ]
+    },
+    {
+     "index": 8,
+     "verdict": "confirmed",
+     "correction": "Correct. More precisely, the default fractional tolerance is null, which means scrubbing uses the player-level SeekParameters. Those are EXACT here because neither player sets any.",
+     "evidence": [
+      "media3-exoplayer-1.11.1 androidx/media3/exoplayer/ExoPlayer.java:1735-1756",
+      "media3-exoplayer-1.11.1 androidx/media3/exoplayer/ScrubbingModeParameters.java:82-128",
+      "media3-exoplayer-1.11.1 androidx/media3/exoplayer/ExoPlayerImplInternal.java:1679-1686, 771-774 (queued seek runs after the pending one completes)"
+     ]
+    },
+    {
+     "index": 9,
+     "verdict": "confirmed",
+     "correction": "Correct. Additional detail: ffmpeg also (re)starts when there is no current transcoding index. The gap threshold is 24 seconds' worth of segments: 8 segments of 3 s, or 4 segments of 6 s for stream copy. The server first waits for active requests on the current job, then kills jobs for the deviceId and playSessionId. Client-side HLS transcode profiles (TS, or fMP4 if enabled) are confirmed.",
+     "evidence": [
+      "jellyfin@v12.4:Jellyfin.Api/Controllers/VideosController.cs:467-480",
+      "jellyfin@v12.4:Jellyfin.Api/Helpers/FileStreamResponseHelpers.cs:105-110",
+      "jellyfin@v12.4:Jellyfin.Api/Controllers/DynamicHlsController.cs:1427-1520",
+      "jellyfin@v12.4:MediaBrowser.Controller/Streaming/StreamState.cs:73-104",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/util/profile/deviceProfile.kt:194-220",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackManager.kt:36-58"
+     ]
+    },
+    {
+     "index": 10,
+     "verdict": "unverifiable",
+     "correction": "The AOSP facts are confirmed: DEFAULT_LONG_PRESS_TIMEOUT is 400 and KEY_REPEAT_DELAY is 50, and InputManagerService feeds both to the dispatcher. However, getKeyRepeatTimeout() returns getLongPressTimeout(), which reads Settings.Secure.LONG_PRESS_TIMEOUT, so 400 ms is only the default and a user or OEM can change it. The Wholphin comment is confirmed. The 2-3 events/s inference cannot be checked without the device. The arithmetic is right, but it assumes a continuous hold with a 15 s step, and in the legacy player a tap with the overlay hidden does not jump at all. The recommendation to use eventTime - downTime is sound.",
+     "evidence": [
+      "AOSP android11-release core/java/android/view/ViewConfiguration.java:78, 89, 597-600 (LONG_PRESS_TIMEOUT secure setting), 615-624",
+      "AOSP android11-release services/core/java/com/android/server/input/InputManagerService.java:2099-2106",
+      "Wholphin@c530f5c5:app/src/main/java/com/github/damontecres/wholphin/ui/playback/SeekAcceleration.kt:15"
+     ]
+    },
+    {
+     "index": 11,
+     "verdict": "partly-wrong",
+     "correction": "The mechanism is accurately described: DpadSeekKeyHandler, DpadSeekNavigator (TAP_STEP_MS=5000, gcd grid, positionBeforeStep), DpadSeekCommitter (1500/250 ms), and the synthesized DPAD_CENTER ACTION_UP sent through progressBar.dispatchKeyEvent. A cancelled key sends BACK instead. The licence (GPL-2.0, README says GPL-2.0-or-later, base v0.19.10) and the tests are confirmed, and v0.19.10's CustomSeekProvider grid is indeed absolute (i*forwardTime). Corrections: (a) a 4th upstream file is touched. LeanbackOverlayFragment.onPause adds playerGlue.cancelDpadSeekCommit(). (b) The hook is about 30 lines and sits after two other BetterJelly hooks (cancelSegmentCountdownOnBack, revealControlsOnCenter), not at the very top. (c) Held backward steps use skipBackLength, unlike upstream. (d) 'Precision remote seeking' is the GitHub repo description; README:11 has the feature wording. Changed-line counts against v0.19.10 include unrelated features (glue 119, fragment 108, CustomSeekProvider 23).",
+     "evidence": [
+      "betterjelly@d84fd079:README.md:11, 39; gh api repos/onurmom365/betterjelly-androidtv: description and license GPL-2.0",
+      "betterjelly@d84fd079:app/src/main/java/org/jellyfin/androidtv/ui/playback/DpadSeekKeyHandler.java:1-47",
+      "betterjelly@d84fd079:app/src/main/java/org/jellyfin/androidtv/ui/playback/overlay/DpadSeekNavigator.java:7, 13-41",
+      "betterjelly@d84fd079:app/src/main/java/org/jellyfin/androidtv/ui/playback/overlay/DpadSeekCommitter.java:5-6",
+      "betterjelly@d84fd079:app/src/main/java/org/jellyfin/androidtv/ui/playback/overlay/CustomPlaybackTransportControlGlue.java:195, 427-492",
+      "betterjelly@d84fd079:app/src/main/java/org/jellyfin/androidtv/ui/playback/CustomPlaybackOverlayFragment.java:535-566",
+      "diff jf-v0.19.10 vs betterjelly LeanbackOverlayFragment.java: +118 'if (playerGlue != null) playerGlue.cancelDpadSeekCommit();'",
+      "jf-v0.19.10 CustomSeekProvider.kt (gh api): getSeekPositions = i*forwardTime",
+      "betterjelly@d84fd079:app/src/test/kotlin/ui/playback/DpadSeekKeyHandlerTests.kt, overlay/DpadSeekNavigatorTests.kt, overlay/DpadSeekCommitterTests.kt",
+      "leanback-1.2.0 PlaybackTransportRowPresenter.java:88-93, 106-108, 495-499"
+     ]
+    },
+    {
+     "index": 12,
+     "verdict": "partly-wrong",
+     "correction": "The facts about licence, being a non-fork, media3 1.11.1, the SEEKBAR_TRICKPLAY conflated channel with debounce(750) -> player.seekTo, and the default SEEKBAR_MINIMAL seeking on every accelerated repeat are all confirmed. The multiplier description is wrong. The caller passes (repeatCount - 8), and calculateSeekAccelerationMultiplier divides by 3 internally, so the tier index is (repeatCount-8)/3, not repeatCount/3. The behaviour is also misdescribed: repeats 1-7 do nothing, and a press released before repeat 8 seeks once on KeyUp, so taps act on release. Hold-to-seek runs only when controls are hidden and skipWithLeftRight is enabled. Tier caps by title length: <30 min x2, <90 min x4, <150 min x6, otherwise x10. In SEEKBAR_TRICKPLAY the debounce fires 750 ms after the last change, not specifically on release.",
+     "evidence": [
+      "Wholphin@c530f5c5:app/src/main/java/com/github/damontecres/wholphin/ui/playback/SeekAcceleration.kt:3-52",
+      "Wholphin@c530f5c5:app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackKeyHandler.kt:129-199 (130-136 guard; 141-157; 160-166 KeyUp)",
+      "Wholphin@c530f5c5:app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackPage.kt:230-246, 395-402",
+      "Wholphin@c530f5c5:app/src/main/java/com/github/damontecres/wholphin/ui/playback/overlay/SeekBarState.kt:39-53",
+      "Wholphin@c530f5c5:app/src/main/java/com/github/damontecres/wholphin/preferences/AppPreference.kt:729-739",
+      "Wholphin@c530f5c5:app/src/main/java/com/github/damontecres/wholphin/ui/Extensions.kt:256-261",
+      "gh api repos/damontecres/Wholphin: license GPL-2.0, fork false; tag v1.1.2 -> c530f5c5"
+     ]
+    },
+    {
+     "index": 13,
+     "verdict": "confirmed",
+     "correction": "All the factual parts check out: the commit message, the file stats, the PR #4803 comment by lgruen on 2026-06-28, and the final commitNativeScrub reading getControlsRow().getCurrentPosition() and calling PlaybackController.seek() and then hideOverlay() without stopSeek. Also: on a hold, the first ACTION_DOWN (repeatCount 0) already calls fastForward()/rewind(), so every hold starts with a pending 800 ms skip() before the scrub. The key-up returns false and continues to the progress bar, which consumes it without acting. The point about mInSeek/mIsSeek being left set is source-supported (setSeekMode is called only from the chained client's onSeekStarted/onSeekFinished) but not device-tested.",
+     "evidence": [
+      "gh api repos/lgruen/jellyfin-androidtv/commits/93daa8137a (message quoted)",
+      "gh api compare master...lgruen:jellyfin-androidtv:release-vlc-seek (CustomPlaybackOverlayFragment.java +156 -8; ScrubPreviewView.kt +50; TrickplayScrubLoader.kt +92)",
+      "lgruen@93daa8137a:app/src/main/java/org/jellyfin/androidtv/ui/playback/CustomPlaybackOverlayFragment.java:500-524, 648-662",
+      "https://github.com/jellyfin/jellyfin-androidtv/pull/4803 (lgruen comment 2026-06-28T23:21:38Z)",
+      "leanback-1.2.0 PlaybackSupportFragment.java:1125-1187"
+     ]
+    },
+    {
+     "index": 14,
+     "verdict": "confirmed",
+     "correction": "Correct, with one wording nuance. On #4803 the maintainer did not suggest replacing the seekbar UI. He wrote: 'I'm currently unsure if this is the correct approach or if we should replace the entire seekbar UI to avoid hacking into leanback code.' #4803 was closed with 'Closing as stale (unresolved merge conflicts for months)', label 'merge conflict'. #5913 is still OPEN, with CHANGES_REQUESTED on 2026-12-13. #5774 modifies the legacy CustomPlaybackOverlayFragment and is open. #6084 was opened 2026-12-15 and has 0 comments.",
+     "evidence": [
+      "gh api repos/jellyfin/jellyfin-androidtv/pulls/5913/reviews (nielsvanvelzen CHANGES_REQUESTED 2026-12-13: 'We do not accept changes that hack into the leanback UI')",
+      "gh api repos/jellyfin/jellyfin-androidtv/pulls/4803/reviews and issues/4803/comments (closed 2026-08-04 as stale)",
+      "gh api repos/jellyfin/jellyfin-androidtv/issues/5673/comments ('The current video player only uses the forward duration ... not our code'; 'Closing as invalid')",
+      "gh api repos/jellyfin/jellyfin-androidtv/issues/6084 (open, 0 comments)",
+      "gh api repos/jellyfin/jellyfin-androidtv/pulls/5774/files (CustomPlaybackOverlayFragment.java +40 -6)"
+     ]
+    },
+    {
+     "index": 15,
+     "verdict": "confirmed",
+     "correction": "The defaults (10 s, 320 px, 10x10) and the Size.ORIGINAL plus SubsetTransformation crop are confirmed. getThumbnail is called only when the hero index changes, which happens on every step. With the owner's 320 px trickplay, each request decodes a full tile sheet (about 3200 px wide for 16:9) before cropping. Whether Coil's memory cache avoids repeated decodes is UNVERIFIED, because the cache key includes the per-thumb transformation.",
+     "evidence": [
+      "jellyfin@v12.4:MediaBrowser.Model/Configuration/TrickplayOptions.cs:40-55",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/overlay/CustomSeekProvider.kt:83-131",
+      "leanback-1.2.0 PlaybackTransportRowPresenter.java:170-231 (early return when mThumbHeroIndex == thumbHeroIndex)"
+     ]
+    },
+    {
+     "index": 16,
+     "verdict": "unverifiable",
+     "correction": "This is a design proposal and cannot be checked as fact. Its sub-claims are mostly sound: the hook points exist, the curve values compute correctly (d(1)=21.0, d(2)=308, d(3)=1305, d(4)=3456, d(5)=7205 s), and leanback and media3 are unchanged between v0.20.2 and master. Corrections and risks: (1) The 5 s grid must be anchored at the current position, as BetterJelly does. Otherwise a tap from an off-grid position moves less than 5 s. Leanback also steps from the row's mCurrentTimeInMs, which can lag the player. (2) wasSeeking is a private field in PlaybackController, so 'defer/retry while a seek is in progress' needs an extra upstream edit (an accessor). (3) PlaybackController.seek() always resumes playback, so an auto-commit also unpauses a user who was paused. (4) For d(t) the cubic must be clamped for t<0.4 s, or it yields less than 5 s. (5) The 20-40 line estimate is optimistic. BetterJelly's equivalent touched 4 upstream files, including LeanbackOverlayFragment.onPause, with about 30 hook lines in the fragment alone. (6) Consider open PR #5913 (escalating steps through skip(), single seek after presses stop) as an alternative hook. Device behaviour of every part is UNVERIFIED.",
+     "evidence": [
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/CustomPlaybackOverlayFragment.java:474-626",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/overlay/CustomPlaybackTransportControlGlue.java:173-183",
+      "jf-v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackController.java:116 (private boolean wasSeeking), 980-989, 1050-1057",
+      "leanback-1.2.0 PlaybackTransportRowPresenter.java:106-108, 304-312; PlaybackTransportControlGlue.java:374-391",
+      "betterjelly@d84fd079 CustomPlaybackOverlayFragment.java:535-566; LeanbackOverlayFragment.java:118",
+      "gh api compare v0.20.2...master: no seek-related changes; libs.versions.toml leanback 1.2.0 / media3 1.11.1 unchanged",
+      "https://dl.google.com/android/maven2/androidx/leanback/leanback/maven-metadata.xml (1.3.0-alpha02 present)"
+     ]
+    }
+   ],
+   "missed": [
+    "Prior art missed. Open upstream PR #5913 (NorbertDabrowski/jellyfin-androidtv branch smart-skip @d93f3ac) implements escalating skips for the legacy player. Repeated FF/RW presses step through 5s, 10s, 30s, 1m, 5m, 10m, 30m; a press in the opposite direction steps back; one seek fires after presses stop, reusing skip()'s delay. It shows a pending-offset indicator, and D-pad left/right skip when the controls are hidden or the seekbar is focused. The author reports Shield testing. Footprint: PlaybackController +35/-8, CustomPlaybackOverlayFragment +34, UserSettingPreferences +2, layout +13. Evidence: gh api repos/jellyfin/jellyfin-androidtv/pulls/5913 and pulls/5913/files.",
+    "Legacy PlaybackController.seek() always calls mVideoManager.play() and sets PLAYING, so committing a leanback scrub resumes playback even when the user was paused before scrubbing. This defeats PlaybackTransportControlGlue's mPausedBeforeSeek. Evidence: jf-v0.20.2 PlaybackController.java:1050-1057; leanback-1.2.0 PlaybackTransportControlGlue.java:374-391.",
+    "PlaybackController.skip() (media FF/RW and the on-screen buttons) is ignored unless (isPlaying()||isPaused()) && spinnerOff && position>0, so presses during post-seek buffering are dropped silently. skipRunnable returns without clearing currentSkipPos when the player is not playing or paused, which leaves refreshCurrentPosition pinned to mSeekPosition and makes later skips accumulate from a stale target. This is a pre-existing risk and device behaviour is UNVERIFIED. Evidence: jf-v0.20.2 PlaybackController.java:381-383, 1062-1081.",
+    "The legacy controls row has on-screen Rewind/FastForward actions, added when canSeek. They call VideoPlayerAdapter.rewind()/fastForward() -> PlaybackController.skip(), another seek path. Evidence: jf-v0.20.2 CustomPlaybackTransportControlGlue.java:241-244; overlay/action/FastForwardAction.kt; VideoPlayerAdapter.java:38-48.",
+    "In the rewrite player, default focus is Play/Pause in a row with Rewind and FastForward buttons, so LEFT/RIGHT moves focus rather than seeking. Those buttons seek immediately by the skip preferences. ExoPlayerBackend.seekTo has no fallback for unseekable items: it logs a warning and calls exoPlayer.seekTo anyway. Evidence: jf-v0.20.2 VideoPlayerControls.kt:60-85, 147, 159; playback/media3/exoplayer/src/main/kotlin/ExoPlayerBackend.kt:312-318.",
+    "The legacy rebuild path for unseekable streams (changeVideoStream) calls hlsSegmentApi.stopEncodingProcess on the server for non-direct-play streams. For direct play, the new URL is static=true with no start offset, so it is UNVERIFIED that a rebuilt direct-play stream resumes at the requested position. Evidence: jf-v0.20.2 PlaybackManager.kt:36-49, 76-93; PlaybackController.java:1015-1041.",
+    "Leanback's PlaybackTransportRowView restores the previously focused child before falling back to the progress bar. If the user last focused a control button, D-pad left/right navigates buttons through JF's moveFocus fallback instead of entering scrub mode. Evidence: leanback-1.2.0 PlaybackTransportRowView.java:76-88; jf-v0.20.2 CustomPlaybackTransportControlGlue.java:374-424.",
+    "The first-repeat delay comes from Settings.Secure.LONG_PRESS_TIMEOUT (default 400 ms), not a fixed constant, so the Shield's value may differ. Evidence: AOSP android11-release ViewConfiguration.java:597-600, 615-617.",
+    "master is 13 commits ahead of v0.20.2 with no changes to seek-related code. androidx-leanback 1.2.0 and media3 1.11.1 are unchanged, so the v0.20.2 analysis also applies to master. Evidence: gh api repos/jellyfin/jellyfin-androidtv/compare/v0.20.2...master."
+   ]
+  }
+ },
+ {
+  "area": "devicetest",
+  "research": {
+   "summary": "Yes, an automated gate is feasible with no change to the app. The upstream v0.20.2 app exports no activity, intent or deep link that plays an item by id. The exported StartupActivity, the Watch Next and channel intents, and search suggestions all open the item's details page. What already works is Jellyfin's own remote-control channel. The test machine can start, seek, stop and switch audio or subtitle tracks through the v12.4 API (POST /Sessions/{id}/Playing, /Playing/{Stop|Seek}, /Command). The app acts on those commands, but only while it is in the foreground.\n\nProposed gate:\n1. Idle check over network adb:\n   - `dumpsys window` (mCurrentFocus)\n   - `dumpsys audio` (players list, state:started)\n   - `dumpsys power` (mWakefulness)\n   - `dumpsys media_session`, which only shows other apps; the default video player here publishes no MediaSession\n   - the server's /Sessions for the Shield shows no NowPlayingItem\n2. Keep the current APK, then run `adb install -r` with the new one. A replacing install kills the running app, which is why the idle check comes first.\n3. Wake the Shield, `am start` StartupActivity, and wait until /Sessions shows the new ApplicationVersion with SupportsRemoteControl=true.\n4. For each test file, clear logcat, send PlayNow with startPositionTicks, then optionally Seek and SetAudioStreamIndex/SetSubtitleStreamIndex, then Stop.\n5. Pass or fail each file on these signals:\n   - Turn on the app's own Developer setting \"Enable debugging\" once (Settings > About > Developer). It persists across `install -r` and makes the player log through Media3's EventLogger: renderedFirstFrame (deadline), droppedFrames (budget), the decoder names, audioPositionAdvancing, audioTrackUnderrun and playerFailed.\n   - Fail on Media3's fixed-tag errors: ExoPlayerImplInternal 'Playback error' and 'Recoverable renderer error', 'Video codec error', 'Audio codec error' and 'Audio sink error', and 'Failed to initialize decoder' (decoder fallback).\n   - Fail on the app's message text 'Player error encountered - retrying' and on crashes or ANRs.\n   - On the server: PlayMethod must equal the per-file baseline, TranscodingInfo must be null for direct play, and PositionTicks must keep advancing while IsPaused is false.\n\nThree code facts shape this:\n- The default player silently retries a failed file with direct play off, then direct stream off. A direct-play regression can therefore look like a working transcode, so PlayMethod must be checked against a baseline for every file.\n- The start report reaches the server before any frame is shown, so NowPlayingItem alone proves nothing.\n- The release APK is obfuscated, so the app's own log tags are not stable. Match its messages by text.\n\nRollback on Android 11: the AOSP code lets an adb-shell install downgrade with -d and keep app data, even for non-debuggable apps, although the `pm` help text says \"debuggable packages only\". `adb install --enable-rollback` plus `pm rollback-app` also exists, keeps a rollback for 14 days, and can roll back automatically after 5 crashes in a minute. Both are verified in AOSP source but not on NVIDIA's firmware; try each once on one Shield.\n\nA test-only entry point in the fork is optional. If added, guard it with android:permission=\"android.permission.DUMP\". The adb shell holds that permission and ordinary apps cannot. A custom signature permission would also block adb.\n\nWhat the gate cannot catch:\n- whether the picture is actually correct (color, HDR engaging, black or green frames after the first one)\n- the real audio output (passthrough format at the receiver, audio/video sync)\n- whether subtitles actually appear on screen and are timed right\n- trickplay and remote-control UX\n- file-specific quirks in files it did not sample\n\nIt also depends on the real TV and receiver being on, because the app decides audio passthrough from the HDMI sink. Playing as the owner's account changes their watch history, so use a dedicated test user. Logcat from transcoded sessions contains the user's access token.",
+   "versions_checked": [
+    "jellyfin/jellyfin-androidtv tag v0.20.2 (commit 9e391bc3e624e3152799df47db252d559c738c9e, 2026-12-07)",
+    "jellyfin-androidtv v0.20.2 release APK from GitHub release assets (sha256 c7e2c84f916a43d8403b117d64cfd289d0fac16fa86233e9aa06acdf90ac9701; version.txt 'v0.20.2=200299'), statically inspected only",
+    "jellyfin/jellyfin server tag v12.4 (released 2026-10-26), sparse checkout",
+    "androidx/media tag 1.11.1 (commit 8c6678b657ede1e7883fc164ef73ed483c7796c3), the Media3 version pinned in gradle/libs.versions.toml",
+    "JakeWharton/timber 5.0.1 (Timber.kt)",
+    "jellyfin/jellyfin-sdk-kotlin v1.8.12 (UUIDSerializer.kt, GeneralCommandMessageExtensions.kt, ApiClient.kt, VideosApi.kt)",
+    "AOSP platform/frameworks/base tag android-11.0.0_r48 (API 30): ActivityManagerService, PackageManagerService, PackageManagerServiceUtils, PackageInstallerService, PackageInstallerSession, PackageManagerShellCommand, RollbackManagerServiceImpl, Rollback, RollbackPackageHealthObserver, PackageWatchdog, AppErrors, PowerManagerService, MediaSessionRecord, PlaybackActivityMonitor, AudioPlaybackConfiguration, DisplayContent, ContentProvider, cmds/content Content.java, cmds/input Input.java, cmds/uiautomator DumpCommand.java, packages/Shell/AndroidManifest.xml, core/res/AndroidManifest.xml",
+    "developer.android.com pages fetched 2026-12-20: tools/adb, tools/dumpsys, tools/logcat, studio/test/command-line, studio/run/device, training/testing/other-components/ui-automator (+ legacy), guide/topics/manifest/instrumentation-element, guide/topics/manifest/permission-element, media/media3/exoplayer/debug-logging, reference AudioManager, reference ProcessLifecycleOwner"
+   ],
+   "findings": [
+    {
+     "claim": "Upstream v0.20.2 exports no entry point that plays an item by id. StartupActivity (exported: MAIN, SEARCH and VIEW) opens only the item-details page, either for ACTION_VIEW whose data is the item UUID or for the extra 'ItemId'. ACTION_SEARCH opens the search screen. Android TV channel programs, Watch Next programs and global-search suggestions all reuse that path. The only other exported components are a DreamService guarded by BIND_DREAM_SERVICE and two content providers.",
+     "evidence": [
+      "jellyfin-androidtv@v0.20.2:app/src/main/AndroidManifest.xml:60-133 (StartupActivity exported with MAIN/SEARCH/VIEW; MainActivity and ExternalPlayerActivity have no intent filter)",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/startup/StartupActivity.kt:57-61,137-179 (EXTRA_ITEM_ID='ItemId'; destination = search | userView | Destinations.itemDetails(itemId))",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/integration/LeanbackChannelWorker.kt:128-157,401-403,546-548 (channel/Watch Next intents = StartupActivity + EXTRA_ITEM_ID)",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/integration/MediaContentProvider.kt:127-128 and app/src/main/res/xml/searchable.xml:10-11 (suggestion intent = ACTION_VIEW, data = item id)",
+      "jellyfin-sdk-kotlin@v1.8.12:jellyfin-model/src/jvmMain/kotlin/org/jellyfin/sdk/model/serializer/UUIDSerializer.kt:11-20 (accepts dashed or 32-hex ids)",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/itemdetail/FullDetailsFragment.java:262-271,1088-1093 (Resume, else Play, button gets focus)"
+     ],
+     "status": "VERIFIED",
+     "implication": "Without changing the app, `adb shell am start -a android.intent.action.VIEW -d <itemId> -n <applicationId>/org.jellyfin.androidtv.ui.startup.StartupActivity` opens the details page. A later `input keyevent KEYCODE_DPAD_CENTER` presses the focused Resume or Play button. This works but depends on timing; the server remote-control path in the next finding is more deterministic."
+    },
+    {
+     "claim": "Playback can be started with no app change through Jellyfin's server-side remote control. The app subscribes to PlayMessage, calls retrieveAndPlay(itemIds, startPositionTicks, startIndex), and handles Stop, Seek, Pause and Next playstate commands plus the SetAudioStreamIndex and SetSubtitleStreamIndex general commands. Server v12.4 exposes these as POST /Sessions/{id}/Playing?playCommand=PlayNow&itemIds=..&startPositionTicks=.., POST /Sessions/{id}/Playing/{command}?seekPositionTicks=.., and POST /Sessions/{id}/Command with a GeneralCommand body. Caveats: the subscription is live only while the app process is RESUMED (in the foreground). The app ignores mediaSourceId and the audio/subtitle indexes inside a PlayRequest. For an episode, the server expands the request to the rest of the series when the user has EnableNextEpisodeAutoPlay set. The caller must be the same user, an API key, or a user holding EnableRemoteControlOfOtherUsers.",
+     "evidence": [
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/data/eventhandling/SocketHandler.kt:58-64,98-131,173-185,188-216",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/di/AppModule.kt:110 (SocketHandler bound to ProcessLifecycleOwner lifecycle)",
+      "https://developer.android.com/reference/androidx/lifecycle/ProcessLifecycleOwner (ON_RESUME when first activity resumes; ON_PAUSE/ON_STOP dispatched with a delay after the last activity)",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/util/sdk/SdkPlaybackHelper.kt:288-315",
+      "jellyfin@v12.4:Jellyfin.Api/Controllers/SessionController.cs:119-151,162-184,247-268",
+      "jellyfin@v12.4:Emby.Server.Implementations/Session/SessionManager.cs:1355-1437 (episode expansion at 1401-1424), 1561-1586 (AssertCanControl)",
+      "jellyfin-sdk-kotlin@v1.8.12:jellyfin-model/src/commonMain/kotlin/org/jellyfin/sdk/model/extensions/GeneralCommandMessageExtensions.kt:7-10 (argument keys case-insensitive)"
+     ],
+     "status": "VERIFIED",
+     "implication": "The harness should `am start` the app first, wait for its session in GET /Sessions, then drive each test file with PlayNow plus explicit startPositionTicks. Exercise extra audio tracks and SRT subtitles with SetAudioStreamIndex and SetSubtitleStreamIndex after playback starts. Always send Stop, because the server queues later episodes."
+    },
+    {
+     "claim": "Each test playback changes the account's user data. Playback start increments PlayCount and sets LastPlayedDate. A progress or stop report between MinResumePct (5%) and MaxResumePct (90%) stores a resume position, and above 90% the item is marked played.",
+     "evidence": [
+      "jellyfin@v12.4:Emby.Server.Implementations/Session/SessionManager.cs:844-860",
+      "jellyfin@v12.4:Emby.Server.Implementations/Library/UserDataManager.cs:455-489",
+      "jellyfin@v12.4:MediaBrowser.Model/Configuration/ServerConfiguration.cs:133-145"
+     ],
+     "status": "VERIFIED",
+     "implication": "Testing with the owner's account pollutes Continue Watching, Next Up and play counts. Use a dedicated test user that can see the same libraries, or reset user data afterwards."
+    },
+    {
+     "claim": "If the fork adds a test-only entry point anyway, a custom signature permission is the wrong guard, because the adb shell (com.android.shell, uid 2000) is not signed with WangFin's key and would be refused. The working pattern is android:permission=\"android.permission.DUMP\". DUMP has protection level signature|privileged|development, Shell holds it, and AOSP's own Shell HeapDumpReceiver uses it as a guard. With it, `adb shell am start/am broadcast` can invoke the component and ordinary installed apps cannot. An alternative is an exported ContentProvider whose call() checks Binder.getCallingUid()==SHELL_UID, invoked with `adb shell content call`. The provider must be exported, because AMS applies the exported/permission check to shell callers too.",
+     "evidence": [
+      "https://developer.android.com/guide/topics/manifest/permission-element (protectionLevel 'signature': granted only if the requester is signed with the same certificate)",
+      "AOSP android-11.0.0_r48:core/res/AndroidManifest.xml:3023-3026 (DUMP = signature|privileged|development)",
+      "AOSP android-11.0.0_r48:packages/Shell/AndroidManifest.xml:72 (Shell uses DUMP), 374-382 (HeapDumpReceiver android:permission=DUMP)",
+      "AOSP android-11.0.0_r48:core/java/android/content/ContentProvider.java:509-524 (Transport.call does not clear calling identity)",
+      "AOSP android-11.0.0_r48:cmds/content/src/com/android/commands/content/Content.java:118-122,534-547 (`content call` runs as shell or root)",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/am/ActivityManagerService.java:6830-6864,7592-7606 (external provider access still runs checkContentProviderPermissionLocked with the caller uid)",
+      "https://developer.android.com/tools/adb (Android 4.2.2+ requires accepting the host's RSA key before adb commands run)"
+     ],
+     "status": "VERIFIED",
+     "implication": "The smallest isolated fork change would be one new activity in its own package directory plus one manifest entry, guarded by DUMP, that calls the existing PlaybackHelper.retrieveAndPlay. Because the server Play command already does this, a fork hook is only worth it to emit a structured per-run result, such as DecoderCounters at onVideoDisabled, which EventLogger does not print. Even then, adding an AnalyticsListener in VideoManager.java touches an upstream file and risks rebase conflicts. The security boundary stays adb itself: anyone with an authorized adb key already has full control of the device. A DUMP-guarded component adds no reach beyond that, while an unguarded exported play intent would let any installed app start playback under the user's session."
+    },
+    {
+     "claim": "UI Automator works against the shipped release APK: it drives the app from outside its process, which Google's docs say is suitable for testing minified release builds. A self-instrumenting test APK (targetPackage = its own package) needs no signature match with WangFin. In-process instrumentation such as Espresso, with targetPackage = WangFin, does require the test APK to be signed with the same certificate. On Android 11 AOSP there is no debuggable requirement, and AMS force-stops the target before instrumenting it. In-process tests are impractical anyway, because the release APK renames the playback classes. Raw `input keyevent` and `uiautomator dump` also exist on Android 11.",
+     "evidence": [
+      "https://developer.android.com/training/testing/other-components/ui-automator ('UI Automator lets you test an app from outside of the app's process. This lets you test release versions with minification applied.')",
+      "https://developer.android.com/training/testing/other-components/ui-automator-legacy (cross-app testing; requires API 18+)",
+      "https://developer.android.com/studio/test/command-line (`adb shell am instrument -w <test_package>/<runner>`; -w, -r, -e flags)",
+      "https://developer.android.com/guide/topics/manifest/instrumentation-element (android:targetPackage)",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/am/ActivityManagerService.java:16867-16920 (signature-match check only), 16958 (forceStopPackageLocked of target)",
+      "Static dex inspection of v0.20.2 release APK: PlaybackController/VideoManager/SocketHandler class descriptors absent; only 25 manifest/XML-referenced org.jellyfin.androidtv classes keep their names",
+      "AOSP android-11.0.0_r48:cmds/input/src/com/android/commands/input/Input.java:76,424; packages/Shell/AndroidManifest.xml:80 (INJECT_EVENTS)",
+      "AOSP android-11.0.0_r48:cmds/uiautomator/cmds/uiautomator/src/com/android/commands/uiautomator/DumpCommand.java:42-56"
+     ],
+     "status": "VERIFIED",
+     "implication": "If UI-level coverage is wanted (details page, trickplay scrubbing, error toasts), use a separately signed UI Automator APK installed with `adb install -t` and removed after the run. Do not build Espresso tests against the obfuscated release APK."
+    },
+    {
+     "claim": "The app's own logs go through Timber.DebugTree in every build type, and DebugTree takes its tag from the calling class's simple name. In the minified release APK the playback classes are renamed, so those tags are short obfuscated names that can change from build to build. Message strings survive in the dex, for example 'Player error encountered - retrying', '***** Got error from player' and 'Internal player would %s'. Media3's own tags are literal constants and stable: ExoPlayerImplInternal 'Playback error' and 'Recoverable renderer error'; MediaCodecVideoRenderer 'Video codec error'; MediaCodecAudioRenderer and DecoderAudioRenderer 'Audio codec error' and 'Audio sink error'; MediaCodecRenderer 'Failed to initialize decoder' (decoder fallback). Media3 logs at every level by default, so these appear even without EventLogger. The app's own onPlayerError logs only '***** Got error from player', without the exception.",
+     "evidence": [
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/LogInitializer.kt:22-24",
+      "timber@5.0.1:timber/src/main/java/timber/log/Timber.kt:204-226 (tag = stack-trace class simple name)",
+      "jellyfin-androidtv@v0.20.2:app/build.gradle.kts:54-58 and app/proguard-rules.pro:1 (minify on, no keep rules)",
+      "Static dex inspection of release APK (message strings present, class names absent)",
+      "media3@1.11.1:libraries/exoplayer/src/main/java/androidx/media3/exoplayer/ExoPlayerImplInternal.java:109,962,969,1006,1023",
+      "media3@1.11.1:libraries/exoplayer/src/main/java/androidx/media3/exoplayer/video/MediaCodecVideoRenderer.java:155,1707",
+      "media3@1.11.1:libraries/exoplayer/src/main/java/androidx/media3/exoplayer/audio/MediaCodecAudioRenderer.java:123,627,1320; .../audio/DecoderAudioRenderer.java:115,385,894,1012",
+      "media3@1.11.1:libraries/exoplayer/src/main/java/androidx/media3/exoplayer/mediacodec/MediaCodecRenderer.java:229,1341-1345",
+      "media3@1.11.1:libraries/common/src/main/java/androidx/media3/common/util/Log.java:50,135",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/VideoManager.java:141-147",
+      "https://developer.android.com/media/media3/exoplayer/debug-logging ('By default, ExoPlayer only logs errors'; `adb logcat EventLogger:* ExoPlayerImpl:* *:s`)"
+     ],
+     "status": "VERIFIED",
+     "implication": "Filter logcat on Media3 tags, and match the app's own lines by message text and the process PID, never by tag. Stream logcat (`adb logcat -v epoch`) during each test rather than reading the ring buffer afterwards."
+    },
+    {
+     "claim": "The app's Developer setting 'Enable debugging' (pref_enable_debug, default off) attaches Media3's EventLogger to both the default player and the new player. It is reachable in release builds at Settings > About > Developer. EventLogger (tag 'EventLogger') logs renderedFirstFrame, droppedFrames, videoDecoderInitialized and audioDecoderInitialized with the decoder name, audioPositionAdvancing, audioTrackUnderrun (error level), playerFailed, state and isPlaying with mediaPos, and the track list with supported= flags. onRenderedFirstFrame is documented as firing when a frame is first rendered after the surface is set, the renderer resets or the stream changes. Dropped frames are reported in batches of 50 or more (MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY) and flushed when the renderer stops.",
+     "evidence": [
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/VideoManager.java:106-108",
+      "jellyfin-androidtv@v0.20.2:playback/media3/exoplayer/src/main/kotlin/ExoPlayerBackend.kt:141-142 and app/src/main/java/org/jellyfin/androidtv/di/PlaybackModule.kt:78",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/preference/UserPreferences.kt:191",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/settings/screen/SettingsDeveloperScreen.kt:41-52; .../screen/about/SettingsAboutScreen.kt:71-78",
+      "media3@1.11.1:libraries/exoplayer/src/main/java/androidx/media3/exoplayer/util/EventLogger.java:62,134,254,322,336-340,404-409,426,439,457",
+      "media3@1.11.1:libraries/common/src/main/java/androidx/media3/common/Player.java:1235-1242",
+      "media3@1.11.1:libraries/exoplayer/src/main/java/androidx/media3/exoplayer/DefaultRenderersFactory.java:108,507; .../video/MediaCodecVideoRenderer.java:1186-1188,2388-2390,2596-2604"
+     ],
+     "status": "VERIFIED",
+     "implication": "Turn the setting on once per Shield; the preference survives `adb install -r` because data is kept. This gives first-frame and dropped-frame signals without code changes. Per test, assert: renderedFirstFrame within a deadline (again after each Seek, which is INFERRED from the 'renderer reset' contract), summed droppedFrames under a budget after a warm-up period, decoder names equal to the stored baseline, audioPositionAdvancing present, and no audioTrackUnderrun or playerFailed. Side effect: debug mode also shows extra media info on the details screen (FullDetailsFragment.java:659)."
+    },
+    {
+     "claim": "Three behaviors of the default player make naive signals misleading. (1) On a player error it retries: the first retry disables direct play and the second disables direct stream, and only after 3 errors within 30 s does it give up and close. A direct-play regression can therefore show up as a working transcode. (2) If fetching stream info fails for a non-live item, the error is only logged and the player sits on its spinner. (3) The start report reaches the server right after player.start(), before any frame is rendered. Progress reports follow every 3 s, and only while ExoPlayer reports isPlaying.",
+     "evidence": [
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackController.java:258-281 (playerErrorEncountered), 523-524 (retries disable DirectPlay then DirectStream), 589-595 (stream-info error only logged), 695-712 (reportStart right after mVideoManager.start()), 59 and 1112-1131 (3 s progress loop guarded by isPlaying())",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackManager.kt:36-58 (PlayMethod choice)",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackLauncher.kt:60-68 and UserPreferences.kt:196 (legacy player is the default; playback_new=false)"
+     ],
+     "status": "VERIFIED",
+     "implication": "Gate rules: fail if any 'Player error encountered' or 'Playback error' line appears; fail if the PlayMethod reported to the server differs from that file's baseline (for example DirectPlay becoming Transcode); fail if no first frame arrives within N seconds, which catches the silent spinner. Never treat 'NowPlayingItem present' as success. Test whichever player (legacy or new) WangFin actually ships enabled."
+    },
+    {
+     "claim": "Server-side signals from GET /Sessions on v12.4: PlayState (IsPaused, PositionTicks, PlayMethod, AudioStreamIndex, SubtitleStreamIndex, MediaSourceId) is copied from what the client reports. TranscodingInfo is set by the server's own transcode job, keyed by deviceId, and includes IsVideoDirect, IsAudioDirect, Width, Height and TranscodeReasons. The DTO also carries ApplicationVersion, Client (upstream sends 'Jellyfin for Android TV') and SupportsRemoteControl, which requires capabilities plus a live media-control socket.",
+     "evidence": [
+      "jellyfin@v12.4:Emby.Server.Implementations/Session/SessionManager.cs:447-456 (PlayState from client report), 1253-1285 (SessionInfoDto fields), 2008-2023 (ReportTranscodingInfo)",
+      "jellyfin@v12.4:MediaBrowser.Model/Session/PlayerStateInfo.cs, MediaBrowser.Model/Session/TranscodingInfo.cs:10-75",
+      "jellyfin@v12.4:MediaBrowser.Controller/Session/SessionInfo.cs:262-280",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/di/AppModule.kt:89-93; app/src/main/java/org/jellyfin/androidtv/util/apiclient/ReportingHelper.kt:35-42,67-74"
+     ],
+     "status": "VERIFIED",
+     "implication": "TranscodingInfo is authoritative for whether a transcode or remux happened, so use it to catch direct-play regressions against a baseline, and use ApplicationVersion to confirm the new build is the one connected. PositionTicks advancing only proves the player clock is running; it cannot detect black or corrupt video while audio plays. Combine it with the device-side first-frame and dropped-frame logs."
+    },
+    {
+     "claim": "Idle detection: the default (legacy) video player publishes no MediaSession. The media3 session plugin is installed only into the new PlaybackManager, which handles audio and the opt-in new video player. So `dumpsys media_session` will not show WangFin video playback, though it does show playback state for other apps that publish sessions. Device-side alternatives, per AOSP 11 dump code: `dumpsys audio` lists every AudioTrack player as 'AudioPlaybackConfiguration piid:.. u/pid:UID/PID state:started|paused'; `dumpsys power` prints 'mWakefulness=' and 'Wake Locks:'; `dumpsys window` prints 'mCurrentFocus='. Official documentation covers only the dumpsys tool, not these output formats.",
+     "evidence": [
+      "grep of jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/ for 'mediasession' returned no matches; app/src/main/java/org/jellyfin/androidtv/di/PlaybackModule.kt:87-93 (media3SessionPlugin installed into new PlaybackManager)",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/media/MediaSessionRecord.java:467-484 (dump prints package, active, state=PlaybackState)",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/audio/PlaybackActivityMonitor.java:386-408; media/java/android/media/AudioPlaybackConfiguration.java:492-498,576-577",
+      "https://developer.android.com/reference/android/media/AudioManager#getActivePlaybackConfigurations() (API 26)",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/power/PowerManagerService.java:3786-3787,3944",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/wm/DisplayContent.java:3017",
+      "https://developer.android.com/tools/dumpsys (documents the tool and options only)"
+     ],
+     "status": "VERIFIED",
+     "implication": "Treat the Shield as idle only when all of these hold: no 'state:started' AudioTrack player for any uid; no media_session with state PLAYING; mCurrentFocus is not a playback activity (or mWakefulness=Asleep); and the server's /Sessions shows no NowPlayingItem for the device. Parse the dumps defensively, since their format is not a stable API, and confirm it once on the Shield's firmware."
+    },
+    {
+     "claim": "Installing over network adb: `adb install -r` reinstalls and keeps data. A replacing install kills the running app: PackageManager removes the old package with DELETE_KEEP_DATA but without DONT_KILL, then sends ACTION_PACKAGE_REMOVED with EXTRA_REPLACING, and AMS force-stops the package. `--dont-kill` is documented only for installing a new feature split. Instrumenting the app also force-stops it. No official NVIDIA page documenting the Shield's 'Network debugging' toggle was found; only third-party guides.",
+     "evidence": [
+      "https://developer.android.com/tools/adb (pm install: '-r: Reinstall an existing app, keeping its data'; wireless connection sections)",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/pm/PackageManagerService.java:16453-16459,17244-17246,18631-18634",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/am/ActivityManagerService.java:16172-16182 (forceStopPackageLocked unless EXTRA_DONT_KILL_APP)",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/pm/PackageManagerShellCommand.java:2797-2799,3629 ('--dont-kill: installing a new feature split, don't kill running app')",
+      "Web search 2026-12-20 found only third-party guides for SHIELD Network debugging on TCP 5555"
+     ],
+     "status": "VERIFIED",
+     "implication": "An install during playback interrupts it, so run the idle check right before installing. The Shield's network-debugging setup is UNVERIFIED from NVIDIA sources; confirm the port and authorization prompt on the device."
+    },
+    {
+     "claim": "Downgrading a non-debuggable release app with `adb install -r -d` and keeping its data is permitted on AOSP Android 11 when the install comes from the adb shell. The shell's `pm` help text says '-d: allow version code downgrade (debuggable packages only)', but in the code, sessions created by shell or root always get INSTALL_ALLOW_DOWNGRADE, and isDowngradePermitted returns true when -d (INSTALL_REQUEST_DOWNGRADE) is also set. Without -d, a lower versionCode fails with INSTALL_FAILED_VERSION_DOWNGRADE. `adb uninstall -k` does not get around this, because the package that kept its data still blocks the downgrade.",
+     "evidence": [
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/pm/PackageInstallerService.java:536-537,575-580,736-739",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/pm/PackageManagerServiceUtils.java:878-905",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/pm/PackageManagerService.java:14978-15020 (dataOwnerPkg includes uninstall -k case), 23832-23843 (checkDowngrade)",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/pm/PackageManagerShellCommand.java:2787-2789,3624",
+      "https://developer.android.com/tools/adb ('-d: Allow version code downgrade.')",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/auth/store/AuthenticationStore.kt:65-85 (unknown store version -> empty -> logged out)"
+     ],
+     "status": "VERIFIED",
+     "implication": "VERIFIED in AOSP source only; behavior on NVIDIA's Shield firmware is UNVERIFIED, so prove it once by downgrading on one Shield. Keep every deployed APK and its sha256 on the test machine. A downgrade is safe only if the newer build did not migrate on-device data to a format the older one rejects; for example, a future auth-store version bump would log the user out. Rolling forward (rebuild the old code and redeploy it) remains the most robust rollback."
+    },
+    {
+     "claim": "Android 11 also has native app rollback from the shell. `adb install -r --enable-rollback new.apk` sets the installer to com.android.shell, which holds TEST_MANAGE_ROLLBACKS, and that permission allows rollback for any package; the code comments call this a testing path. Rollbacks expire after 14 days. `adb shell pm rollback-app <pkg>` reinstalls the previous APK with requestDowngrade and restores the user-data snapshot. Once the rollback is available, the package is health-monitored: 5 crashes or ANRs within 1 minute can trigger an automatic rollback, and a native-crash loop triggers rollbackAll.",
+     "evidence": [
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/pm/PackageManagerShellCommand.java:297,471-516,2871-2883",
+      "AOSP android-11.0.0_r48:packages/Shell/AndroidManifest.xml:94-95",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/rollback/RollbackManagerServiceImpl.java:106-108,1013-1030,1180-1189",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/rollback/Rollback.java:416-425,504,531",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/rollback/RollbackPackageHealthObserver.java:95-117",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/PackageWatchdog.java:110-118; services/core/java/com/android/server/am/AppErrors.java:465-466,931-932"
+     ],
+     "status": "VERIFIED",
+     "implication": "Verified in AOSP source only; UNVERIFIED on Shield firmware, where the vendor may have disabled RollbackManager. If it works there, it gives one-command rollback and a free crash-loop safety net. It can also roll back without warning, which may be surprising, so log the result of `dumpsys rollback` (UNVERIFIED service name) or `pm rollback-app` in the harness."
+    },
+    {
+     "claim": "Upstream versionCode is derived from the version name: v0.20.2 = 200299 (major*1e6 + minor*1e4 + patch*100, with 99 for a final release). A WangFin respin of the same upstream tag gets the same versionCode, and an equal versionCode is accepted as an update.",
+     "evidence": [
+      "jellyfin-androidtv@v0.20.2:buildSrc/src/main/kotlin/VersionUtils.kt:13-60",
+      "GitHub release asset version.txt for v0.20.2: 'v0.20.2=200299'",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/pm/PackageManagerService.java:23832-23843"
+     ],
+     "status": "VERIFIED",
+     "implication": "Give each WangFin build a strictly increasing versionCode, for example an extra build counter in the fork's own build logic, so a re-release of known-good code is always a normal upgrade and never needs -d."
+    },
+    {
+     "claim": "Direct-play and passthrough decisions depend on the live HDMI chain. The device profile checks audio passthrough (AC3, EAC3, DTS, TrueHD) against AudioCapabilities from the connected sink. Video HEVC/HDR support comes from codec capabilities, not from the display.",
+     "evidence": [
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/util/profile/codec/audioPassthrough.kt:13-33",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/util/profile/deviceProfile.kt:88-117",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/util/profile/codec/HevcCodecCapabilities.kt:53-59"
+     ],
+     "status": "INFERRED",
+     "implication": "The code dependency is verified; the effect on a run with the TV or receiver off is inferred. Results from such a run may not match real use: audio may be decoded instead of passed through, or direct play may become transcode, and refresh-rate or HDR mode switching would not be exercised. Waking the Shield (KEYCODE_WAKEUP) may power on the TV through HDMI-CEC (UNVERIFIED). Run the gate with the real chain powered on, or record the sink state with each result."
+    },
+    {
+     "claim": "Captured logcat can contain the user's Jellyfin access token. The app logs every stream URL ('Video path set to: %s'), and for transcode and remux sessions the server's TranscodingUrl embeds ApiKey=<token>. Separately, upstream exports MediaContentProvider with no permission, so any app on the Shield can run library searches through the logged-in session.",
+     "evidence": [
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/VideoManager.java:395",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackManager.kt:50-57 (transcodingUrl used as mediaUrl)",
+      "jellyfin@v12.4:Jellyfin.Api/Helpers/MediaInfoHelper.cs:312,325; MediaBrowser.Model/Dlna/StreamInfo.cs:1032-1036",
+      "jellyfin-androidtv@v0.20.2:app/src/main/AndroidManifest.xml:89-93; app/src/main/java/org/jellyfin/androidtv/integration/MediaContentProvider.kt:51-72,91-131"
+     ],
+     "status": "VERIFIED",
+     "implication": "The harness must redact 'ApiKey=' from stored logs and treat its log archive as secret. Any test entry point the fork adds must not repeat the unguarded exported-provider pattern."
+    },
+    {
+     "claim": "Blind spots of this gate: it cannot confirm correct pixels (colour, HDR or HDR10+ actually engaged on the TV, corruption after the first frame), real audio output (passthrough format reaching the receiver, audio/video sync), on-screen SRT rendering and timing (EventLogger logs selected tracks, not cues), trickplay or remote-control UX, or problems specific to files it did not sample. Dropped-frame counts are batched (50 or more) and noisy around start-up and display-mode switches.",
+     "evidence": [
+      "media3@1.11.1:libraries/exoplayer/src/main/java/androidx/media3/exoplayer/util/EventLogger.java (no cue/subtitle-render logging; videoDisabled logs no counters at 451)",
+      "media3@1.11.1:libraries/exoplayer/src/main/java/androidx/media3/exoplayer/video/MediaCodecVideoRenderer.java:2388-2390",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackController.java:283-290 (display-mode enumeration for refresh-rate switching)"
+     ],
+     "status": "INFERRED",
+     "implication": "Use the gate as a regression filter, not proof. Choose test files by stratifying the library (HEVC Main10, H.264, HEVC 8-bit, 4K, HDR10, HDR10+, each audio codec, multiple audio tracks, SRT), always include files that failed before, and rotate through the rest of the library over many nights. Roll out to one Shield first, then the second. Only an HDMI capture device or a human check can cover pixels and real audio output."
+    }
+   ],
+   "open_questions": [
+    "Is NVIDIA's Android 11 firmware for the Shield a non-debuggable user build that keeps AOSP's shell downgrade behavior (`adb install -r -d`) and RollbackManager (`--enable-rollback`, `pm rollback-app`, automatic watchdog rollback)? A one-time test on one Shield is needed.",
+    "No official NVIDIA documentation was found for the Shield's 'Network debugging' toggle (port, persistence across reboots, whether traffic is encrypted). Only third-party guides exist.",
+    "Does waking the Shield for a test run turn on the TV or switch inputs over HDMI-CEC, and should tests run with the TV and receiver on? Audio passthrough decisions depend on the HDMI sink.",
+    "Which video and audio decoder names does the Shield TV Pro 2019 report for HEVC Main10, H.264 and HDR10/HDR10+? They should be recorded as a baseline from the current production build, not assumed.",
+    "Will WangFin ship the legacy player (default) or the new 'playback_new' player? The gate must test the one actually enabled; only the new player publishes a MediaSession.",
+    "Will the owner accept a dedicated Jellyfin test user, signed in on the test Shield during gate runs, to avoid changing play counts, LastPlayedDate and resume points on their own account?",
+    "Does `adb exec-out screencap` on the Shield capture the video layer (SurfaceView, possibly HDR)? Not checked; a capture card would be needed for pixel-level checks.",
+    "Does renderedFirstFrame reliably fire again after a server-issued Seek on the legacy player? This is inferred from the Player.Listener 'renderer reset' contract and not checked on a device."
+   ]
+  },
+  "verify": {
+   "verdicts": [
+    {
+     "index": 0,
+     "verdict": "partly-wrong",
+     "correction": "The main conclusion holds: nothing in v0.20.2 plays an item by id. StartupActivity is the only component with VIEW/SEARCH filters, VIEW data or the 'ItemId' extra opens Destinations.itemDetails, and channels, Watch Next and search suggestions all use that path. The claim that 'the only other exported components are a DreamService and two content providers' is true of app/src/main/AndroidManifest.xml but false for the shipped APK. The release APK's merged binary manifest also exports: org.jellyfin.playback.media3.session.AndroidMediaService (exported=true, NO permission, MediaSessionService/MediaBrowserService filters, from the playback/media3/session module); androidx.compose.ui.tooling.PreviewActivity (exported=true, NO permission, because ui-tooling sits in the implementation 'androidx-compose' bundle); androidx.media3.session.BluetoothValidationActivity (BLUETOOTH_PRIVILEGED); WorkManager SystemJobService (BIND_JOB_SERVICE); and WorkManager DiagnosticsReceiver plus androidx ProfileInstallReceiver (both android:permission=DUMP). None of these plays an item by id. The activity-alias .startup.StartupActivity is present but not exported. Further caveats on the keyevent path: (a) Play on a MOVIE at position 0 calls getItemsToPlay with allowIntros=true, and cinema mode defaults to true, so intros are fetched from the server first. Whether a stock 12.4 server returns any is UNVERIFIED. (b) The undashed 32-hex id form is parsed only in lowercase (regex [a-z\\d]); the dashed form goes through UUID.fromString.",
+     "evidence": [
+      "jellyfin-androidtv@v0.20.2:app/src/main/AndroidManifest.xml:60-133 (re-read)",
+      "Binary AndroidManifest.xml of the GitHub release asset jellyfin-androidtv-v0.20.2-release.apk, parsed with a local AXML dumper: AndroidMediaService exported=true without permission; PreviewActivity exported=true without permission; DiagnosticsReceiver and ProfileInstallReceiver permission=android.permission.DUMP exported=true; versionCode=0x30e6b (200299)",
+      "jellyfin-androidtv@v0.20.2:playback/media3/session/src/main/AndroidManifest.xml (AndroidMediaService exported, tools:ignore=ExportedService); app/build.gradle.kts:118 (implementation(projects.playback.media3.session))",
+      "jellyfin-androidtv@v0.20.2:gradle/libs.versions.toml:141-145 (androidx-compose bundle includes androidx-compose-ui-tooling); app/build.gradle.kts:153",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/startup/StartupActivity.kt:57-61,137-179 (verified)",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/integration/LeanbackChannelWorker.kt:128-157,401-403,547-548; MediaContentProvider.kt:127-128; res/xml/searchable.xml:10-11 (verified)",
+      "jellyfin-sdk-kotlin@v1.8.12:jellyfin-model/src/jvmMain/kotlin/org/jellyfin/sdk/model/serializer/UUIDSerializer.kt:11-20 (regex only lowercase [a-z\\d])",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/itemdetail/FullDetailsFragment.java:1086-1093 (initial focus: Resume if visible, else Play), 1224-1237 (play() passes pos==0 && MOVIE as allowIntros)",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/util/sdk/SdkPlaybackHelper.kt:235-238; preference/UserPreferences.kt:82 (pref_enable_cinema_mode default true)"
+     ]
+    },
+    {
+     "index": 1,
+     "verdict": "confirmed",
+     "correction": "All the cited code checks out, but the harness needs these additions. (1) The server answers 204 even when nothing is delivered. SendMessageToSession loops over the session's controllers, and WebSocketController.SendMessage returns Task.CompletedTask when no socket is open. The SDK also closes the WebSocket once no subscriptions remain, which happens when ProcessLifecycleOwner leaves RESUMED. So before each command, check that GET /Sessions shows SupportsRemoteControl=true for the device, and afterwards confirm a NowPlayingItem appears. Never trust the HTTP status. (2) onPlayMessage ignores playCommand, so PlayNext and PlayLast behave like PlayNow. (3) PAUSE, UNPAUSE and PLAY_PAUSE all call playPause(), which toggles. Sending 'Unpause' to a playing session pauses it. REWIND, FAST_FORWARD and PREVIOUS_TRACK are also handled. (4) EnableNextEpisodeAutoPlay defaults to true for users, so episode expansion is the default. (5) AssertCanControl also allows control when the target session has no user.",
+     "evidence": [
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/data/eventhandling/SocketHandler.kt:58-64,98-131,173-185,188-216 (verified; line 203 maps PAUSE/UNPAUSE/PLAY_PAUSE to playPause())",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/di/AppModule.kt:110",
+      "jellyfin-sdk-kotlin@v1.8.12:jellyfin-api/src/commonMain/kotlin/org/jellyfin/sdk/api/sockets/SocketApi.kt:13 ('The WebSocket automatically disconnects when there are no active subscriptions'); DefaultSocketApi.kt:219-224",
+      "jellyfin@v12.4:Emby.Server.Implementations/Session/SessionManager.cs:1325-1334 (SendMessageToSession), WebSocketController.cs:98-119 (no open socket -> Task.CompletedTask)",
+      "jellyfin@v12.4:Jellyfin.Api/Controllers/SessionController.cs:119-151,162-184,247-268 (verified)",
+      "jellyfin@v12.4:Emby.Server.Implementations/Session/SessionManager.cs:1355-1437, 1401-1424, 1561-1586 (verified)",
+      "jellyfin@v12.4:src/Jellyfin.Database/Jellyfin.Database.Implementations/Entities/User.cs:51 (EnableNextEpisodeAutoPlay = true)",
+      "https://developer.android.com/reference/androidx/lifecycle/ProcessLifecycleOwner (ON_PAUSE/ON_STOP 'dispatched with a delay after a last activity passed through them')",
+      "jellyfin-sdk-kotlin@v1.8.12:jellyfin-model/src/commonMain/kotlin/org/jellyfin/sdk/model/extensions/GeneralCommandMessageExtensions.kt:7-10"
+     ]
+    },
+    {
+     "index": 2,
+     "verdict": "confirmed",
+     "correction": "Precision: OnPlaybackStart always increments PlayCount. It sets LastPlayedDate only when the item is not already Played, or does not support position resume. Items that do not support position resume are marked Played at start. Within the 5-90% band, an item shorter than MinResumeDurationSeconds (300 s by default) is marked played instead of storing a resume point. A position within 1 s of the end also counts as played. A stop report with playbackFailed=true leaves user data unchanged. There is one more source of pollution: RememberAudioSelections and RememberSubtitleSelections default to true. Every progress report therefore stores the reported audio and subtitle stream index on that item, so SetAudioStreamIndex/SetSubtitleStreamIndex tests change the remembered track choice.",
+     "evidence": [
+      "jellyfin@v12.4:Emby.Server.Implementations/Session/SessionManager.cs:843-861 (OnPlaybackStart), 971-1007 (progress), 1016-1055 (UpdatePlaybackSettings), 1176-1200 (stop; playbackFailed returns early)",
+      "jellyfin@v12.4:Emby.Server.Implementations/Library/UserDataManager.cs:455-489",
+      "jellyfin@v12.4:MediaBrowser.Model/Configuration/ServerConfiguration.cs:133-145 (MinResumePct 5, MaxResumePct 90, MinResumeDurationSeconds 300)",
+      "jellyfin@v12.4:src/Jellyfin.Database/Jellyfin.Database.Implementations/Entities/User.cs:49-51 (RememberAudioSelections/RememberSubtitleSelections/EnableNextEpisodeAutoPlay = true)"
+     ]
+    },
+    {
+     "index": 3,
+     "verdict": "confirmed",
+     "correction": "Confirmed. The shipped v0.20.2 APK already contains the precedent: androidx WorkManager's DiagnosticsReceiver and androidx ProfileInstallReceiver are exported with android:permission=android.permission.DUMP so that adb can trigger them. DUMP is also granted to privileged system apps ('signature|privileged|development'). So 'ordinary installed apps cannot' is correct, but privileged or preinstalled vendor apps on the Shield could also call such a component. The existing unguarded exported components (MediaContentProvider, ImageProvider, AndroidMediaService, PreviewActivity) are pre-existing upstream exposure.",
+     "evidence": [
+      "AOSP android-11.0.0_r48:core/res/AndroidManifest.xml:3024-3026 (DUMP protectionLevel signature|privileged|development)",
+      "AOSP android-11.0.0_r48:packages/Shell/AndroidManifest.xml:72 (uses DUMP), 374-382 (HeapDumpReceiver android:permission=DUMP)",
+      "AOSP android-11.0.0_r48:core/java/android/content/ContentProvider.java:509-524 (Transport.call does not clear identity)",
+      "AOSP android-11.0.0_r48:cmds/content/src/com/android/commands/content/Content.java:118-122,534-547",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/am/ActivityManagerService.java:6830-6864 (checkComponentPermission(..., cpi.exported)), 7112/7146/7250 (called from getContentProviderImpl), 7592-7606",
+      "Binary manifest of jellyfin-androidtv-v0.20.2-release.apk: DiagnosticsReceiver and ProfileInstallReceiver permission=android.permission.DUMP exported=true",
+      "https://developer.android.com/guide/topics/manifest/permission-element ('signature': granted only if the requesting application is signed with the same certificate)"
+     ]
+    },
+    {
+     "index": 4,
+     "verdict": "confirmed",
+     "correction": "Verified. startInstrumentation checks only that the signatures match (an unsigned first package is also accepted) and has no debuggable check. It then force-stops ii.targetPackage. For a self-instrumenting UI Automator APK that is the test package itself, so WangFin is not force-stopped. Static dex inspection reproduced exactly 25 org.jellyfin.androidtv class descriptors, with PlaybackController, VideoManager and SocketHandler absent. The legacy docs say UI Automator needs API 18+. A test APK built by Gradle is testOnly, so it needs `adb install -t`, which the adb docs list.",
+     "evidence": [
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/am/ActivityManagerService.java:16867-16920 (checkSignatures only), ~16958 (forceStopPackageLocked(ii.targetPackage,...))",
+      "Local dex string-pool dump of classes*.dex from the v0.20.2 release APK: 25 unique Lorg/jellyfin/androidtv/*; descriptors; PlaybackController/VideoManager/SocketHandler absent",
+      "https://developer.android.com/training/testing/other-components/ui-automator ('UI Automator lets you test an app from outside of the app's process. This lets you test release versions with minification applied.')",
+      "https://developer.android.com/training/testing/other-components/ui-automator-legacy ('This framework requires Android 4.3 (API level 18) or higher')",
+      "https://developer.android.com/tools/adb (pm install -t: 'Allow test APKs to be installed')",
+      "AOSP android-11.0.0_r48:cmds/input/src/com/android/commands/input/Input.java:76,424; cmds/uiautomator/.../DumpCommand.java:42-56"
+     ]
+    },
+    {
+     "index": 5,
+     "verdict": "confirmed",
+     "correction": "Verified. Media3's Log defaults to LOG_LEVEL_ALL, and the app never calls setLogLevel. The docs' 'By default, ExoPlayer only logs errors' refers to event logging without EventLogger, so it does not contradict this. Also match the app's own line 'Playback error - %s' (PlaybackController.java:1286, obfuscated tag) and 'Error trying to seek transcoded stream' (1037). All message strings, including 'Video path set to: %s', are present in the release dex.",
+     "evidence": [
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/LogInitializer.kt:23 (only tree planted; repo-wide grep finds no other Timber.plant)",
+      "timber@5.0.1:timber/src/main/java/timber/log/Timber.kt:204-226",
+      "jellyfin-androidtv@v0.20.2:app/build.gradle.kts:54-58; app/proguard-rules.pro:1",
+      "media3@1.11.1: ExoPlayerImplInternal.java:109,962,969,1006,1023; MediaCodecVideoRenderer.java:155,1707; MediaCodecAudioRenderer.java:123,627,1320; DecoderAudioRenderer.java:115,385,894,1012; MediaCodecRenderer.java:229,1341; common/util/Log.java:50,135 (all verified)",
+      "Release dex string pool contains 'Player error encountered - retrying', '***** Got error from player', 'Internal player would %s', 'Video path set to: %s', 'Playback error', 'Video codec error', 'Audio sink error', 'Failed to initialize decoder'",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/VideoManager.java:141-147",
+      "https://developer.android.com/media/media3/exoplayer/debug-logging (quoted text verified)"
+     ]
+    },
+    {
+     "index": 6,
+     "verdict": "confirmed",
+     "correction": "Verified, with two additions. (1) The legacy player reads the flag each time it builds a VideoManager (VideoManager.java:106). The new player reads it only once, inside the Koin singleton createPlaybackManager (PlaybackModule.kt:55,78), so changing the flag takes effect for the new player only after the process restarts. (2) EventLogger writes at DEBUG (logd). On AOSP 11 devices, liblog passes DEBUG unless persist.log.tag or log.tag (including per-tag variants) sets a higher level. Whether the Shield firmware sets those is UNVERIFIED, so check `getprop | grep log.tag` once on each Shield.",
+     "evidence": [
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/VideoManager.java:106-108; playback/media3/exoplayer/src/main/kotlin/ExoPlayerBackend.kt:141-142; app/src/main/java/org/jellyfin/androidtv/di/PlaybackModule.kt:55,78",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/preference/UserPreferences.kt:191; ui/settings/screen/SettingsDeveloperScreen.kt:41-52; ui/settings/screen/about/SettingsAboutScreen.kt:71-78 (gated only by !launchedFromLogin)",
+      "media3@1.11.1:libraries/exoplayer/src/main/java/androidx/media3/exoplayer/util/EventLogger.java:62,134,160,254,322,336-340,404-409,426,439,451,457 (verified)",
+      "media3@1.11.1:libraries/common/src/main/java/androidx/media3/common/Player.java:1235-1242; DefaultRenderersFactory.java:108,507; MediaCodecVideoRenderer.java:1186-1188,2388-2390,2596-2604",
+      "AOSP android-11.0.0_r48:system/core/liblog/logger_write.cpp:317-322 (buf_write default_prio VERBOSE); liblog/properties.cpp:276-289 (persist.log.tag/log.tag override)",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/itemdetail/FullDetailsFragment.java:659"
+     ]
+    },
+    {
+     "index": 7,
+     "verdict": "confirmed",
+     "correction": "Precision on (1): the retry counter resets only when more than 30 s have passed since the PREVIOUS error. The player therefore gives up on the third error in a chain where each error follows the last by 30 s or less, which is not quite '3 errors within 30 s'. It shows a 'too many errors' toast and calls closePlayer. Additions: the 'Internal player would %s' line prints 'direct stream' for both DirectPlay and DirectStream, so it cannot tell the two apart. Use the server's PlayState.PlayMethod for that. A failed seek on a transcoded stream logs 'Error trying to seek transcoded stream' and calls stop() without retrying.",
+     "evidence": [
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackController.java:258-281, 523-524, 581, 589-595, 695-712, 59, 1112-1131, 1033-1040, 1275-1289 (verified)",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackManager.kt:36-58",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackLauncher.kt:60-68; preference/UserPreferences.kt:196"
+     ]
+    },
+    {
+     "index": 8,
+     "verdict": "partly-wrong",
+     "correction": "'TranscodingInfo is authoritative for whether a transcode or remux happened' does not hold for remux. The server CLEARS TranscodingInfo on every playback start or progress report whose PlayMethod is not Transcode. The app reports DirectStream for remux, every 3 s. The transcode job sets it again only from ffmpeg progress callbacks, and it stays cleared after ffmpeg exits. For a DirectStream session it therefore flickers and is often null. TranscodingInfo is dependable only while PlayMethod=Transcode. Use PlayState.PlayMethod (DirectPlay, DirectStream or Transcode) as the primary baseline signal, and TranscodingInfo.TranscodeReasons, IsVideoDirect and IsAudioDirect only when present. ApplicationVersion is BuildConfig.VERSION_NAME, so two WangFin builds of the same upstream tag report the same version unless the fork changes versionName. DeviceId comes from ANDROID_ID, which on Android 8+ is unique per signing key, user and device, and the app then combines it per user. A WangFin build signed with a different key therefore appears as a different DeviceId from upstream; look the session up by Client/DeviceName/UserId, not by a stored upstream DeviceId.",
+     "evidence": [
+      "jellyfin@v12.4:Emby.Server.Implementations/Session/SessionManager.cs:779-782 (start) and 921-924 (progress): if (info.PlayMethod != PlayMethod.Transcode) ClearTranscodingInfo(session.DeviceId)",
+      "jellyfin@v12.4:MediaBrowser.MediaEncoding/Transcoding/TranscodeManager.cs:323-365 (ReportTranscodingInfo from progress), 640-646 (on exit); MediaBrowser.Controller/MediaEncoding/JobLogger.cs:159",
+      "jellyfin@v12.4:Emby.Server.Implementations/Session/SessionManager.cs:447-456, 1253-1285, 2008-2023 (verified)",
+      "jellyfin@v12.4:MediaBrowser.Controller/Session/SessionInfo.cs:262-280; Emby.Server.Implementations/Session/WebSocketController.cs:57 (SupportsMediaControl => HasOpenSockets)",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/util/apiclient/ReportingHelper.kt:42,74 (playMethod = streamInfo.playMethod); di/AppModule.kt:89-93 (ClientInfo(name, BuildConfig.VERSION_NAME)), 81 (androidDevice)",
+      "jellyfin-sdk-kotlin@v1.8.12:jellyfin-core/src/androidMain/kotlin/org/jellyfin/sdk/android/AndroidDevice.kt:24-32 (id = Settings.Secure.ANDROID_ID)",
+      "https://developer.android.com/reference/android/provider/Settings.Secure#ANDROID_ID ('unique to each combination of app-signing key, user, and device')"
+     ]
+    },
+    {
+     "index": 9,
+     "verdict": "confirmed",
+     "correction": "Verified. Note that the media3 MediaSession object belongs to the new PlaybackManager singleton, so `dumpsys media_session` may list an org.jellyfin.androidtv session that is not PLAYING while the legacy player is playing video. Never read that session's state as proof of idle. AudioPlaybackConfiguration.dump prints toString(), which matches the cited format.",
+     "evidence": [
+      "jellyfin-androidtv@v0.20.2: grep of app/src/main/java for 'mediasession' finds only InAppScreensaver.kt/KeyEventExtensions.kt (no legacy-player session); di/PlaybackModule.kt:87-93",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/media/MediaSessionRecord.java:466-484",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/audio/PlaybackActivityMonitor.java:386-408; media/java/android/media/AudioPlaybackConfiguration.java:423-425,492-498,571-577",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/power/PowerManagerService.java:3786-3787,3944; services/core/java/com/android/server/wm/DisplayContent.java:3017"
+     ]
+    },
+    {
+     "index": 10,
+     "verdict": "confirmed",
+     "correction": "Verified in AOSP source and the adb docs. My own search for an official NVIDIA page on SHIELD 'Network debugging' also found only third-party guides, so the Shield-specific part stays UNVERIFIED. Additions: `--dont-kill` does set INSTALL_DONT_KILL_APP, which becomes SCAN_DONT_KILL_APP and DELETE_DONT_KILL_APP. It is documented only for feature splits, and its effect on a full base-APK replace was not checked, so do not rely on it. A replacing install must be signed with the same certificate as the installed package, or it fails with INSTALL_FAILED_UPDATE_INCOMPATIBLE.",
+     "evidence": [
+      "https://developer.android.com/tools/adb (pm install: '-r: Reinstall an existing app, keeping its data'; '-d: Allow version code downgrade.'; Android 4.2.2+ RSA key dialog; adb tcpip 5555)",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/pm/PackageManagerService.java:16453-16459, 17244-17246, 18631-18634, 17403-17429 (upgrade signature check -> INSTALL_FAILED_UPDATE_INCOMPATIBLE)",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/am/ActivityManagerService.java:16166-16182",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/pm/PackageManagerShellCommand.java:2797-2799, 3629",
+      "WebSearch 2026-12-20 (site:nvidia.com): no NVIDIA page describing the Network debugging toggle"
+     ]
+    },
+    {
+     "index": 11,
+     "verdict": "confirmed",
+     "correction": "Verified in AOSP 11 source, with corrections. (1) `dumpsys rollback` is NOT unverified: Context.ROLLBACK_SERVICE = \"rollback\", RollbackManagerService publishes it under that name, and RollbackManagerServiceImpl implements dump(). (2) The 14-day lifetime and the 5-failures-per-minute trigger are defaults that DeviceConfig can override (rollback_lifetime_in_millis, watchdog_trigger_failure_count/duration). (3) The native-crash path is not WangFin's own native crash. PackageWatchdog polls the init property sys.init.updatable_crashing, which marks an unattributable crash of an updatable system process. It then reports FAILURE_REASON_NATIVE_CRASH with an empty package list, and rollbackAll() rolls back EVERY available rollback. So a system-level crash loop could roll WangFin back without warning. WangFin's own crashes and ANRs go through AppErrors to FAILURE_REASON_APP_CRASH/ANR. (4) adb passes --enable-rollback through unchanged to `cmd package install`. Behaviour on Shield firmware remains UNVERIFIED.",
+     "evidence": [
+      "AOSP android-11.0.0_r48:core/java/android/content/Context.java:4504 (ROLLBACK_SERVICE = \"rollback\"); services/core/java/com/android/server/rollback/RollbackManagerService.java:40; RollbackManagerServiceImpl.java:1227 (dump)",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/rollback/RollbackManagerServiceImpl.java:106-108, 520-525 (DeviceConfig override), 1013-1030, 1180-1189",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/PackageWatchdog.java:83-84,110-118,507-518 (sys.init.updatable_crashing -> NATIVE_CRASH with empty list)",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/rollback/RollbackPackageHealthObserver.java:95-125, 406-423",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/rollback/Rollback.java:416-425, 504, 531",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/pm/PackageManagerShellCommand.java:297, 471-516, 2871-2883; packages/Shell/AndroidManifest.xml:93-94",
+      "AOSP android-11.0.0_r48:system/core/adb/client/adb_install.cpp:217-225 (remaining args copied as-is to 'cmd package')"
+     ]
+    },
+    {
+     "index": 12,
+     "verdict": "confirmed",
+     "correction": "Verified, including version.txt 'v0.20.2=200299' and the APK's manifest versionCode 0x30e6b. Precision: an equal versionCode is accepted unless the new baseRevisionCode is lower. Missed hazard: versionName comes from the 'jellyfin.version' Gradle property or the JELLYFIN_VERSION environment variable. Without either it falls back to '0.0.0-dev.1', and getVersionCode turns that into 1. A WangFin build made without the property would then be a DOWNGRADE against any installed release (INSTALL_FAILED_VERSION_DOWNGRADE). The last two digits encode the pre-release number (99 = final), so a WangFin build counter must not break ordering across upstream patch bumps.",
+     "evidence": [
+      "jellyfin-androidtv@v0.20.2:buildSrc/src/main/kotlin/VersionUtils.kt:13-16 (fallback 0.0.0-dev.1), 34-65",
+      "jellyfin-androidtv@v0.20.2:buildSrc/src/main/kotlin/Properties.kt:6-11 (property or JELLYFIN_VERSION env)",
+      "GitHub release asset version.txt for v0.20.2 downloaded: 'v0.20.2=200299'",
+      "AOSP android-11.0.0_r48:services/core/java/com/android/server/pm/PackageManagerService.java:23832-23843"
+     ]
+    },
+    {
+     "index": 13,
+     "verdict": "unverifiable",
+     "correction": "The code dependency is verified. The effect on a run with the TV or receiver off cannot be checked without the device. Precision: on API 30 TV devices, media3 AudioCapabilities gets passthrough encodings from AudioTrack.isDirectPlaybackSupported (the Api29 path), not from the ACTION_HDMI_AUDIO_PLUG extras. Under BitstreamAudioMode.AUTO a codec counts as enabled if passthrough is available OR a platform decoder exists. With the sink off, passthrough would probably be lost, but direct play becomes transcode only for codecs with no local MediaCodec decoder (INFERRED).",
+     "evidence": [
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/util/profile/codec/audioPassthrough.kt:13-33",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/util/profile/deviceProfile.kt:87-95 (AUTO = passthrough || hasAudioDecoder), 97-120",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/util/profile/codec/HevcCodecCapabilities.kt:53-59; display HDR caps used only in deviceProfileReport.kt:252-267",
+      "media3@1.11.1:libraries/exoplayer/src/main/java/androidx/media3/exoplayer/audio/AudioCapabilities.java:155-217 (API>=29 TV path uses getDirectPlaybackSupportedEncodings)"
+     ]
+    },
+    {
+     "index": 14,
+     "verdict": "confirmed",
+     "correction": "The evidence-backed parts check out: EventLogger has no cue, subtitle or text logging, and videoDisabled logs no counters. Dropped frames are reported in batches of 50 or more. Display-mode enumeration exists. The remaining blind spots follow logically from what the signals cover. Add one more: matching on the app's own error messages is not tied to stable tags, so a message wording change in a future upstream release silently disables that matcher. Re-check the strings on every rebase.",
+     "evidence": [
+      "media3@1.11.1:libraries/exoplayer/src/main/java/androidx/media3/exoplayer/util/EventLogger.java (grep -i cue|subtitle|text: no event logging), 451",
+      "media3@1.11.1:libraries/exoplayer/src/main/java/androidx/media3/exoplayer/video/MediaCodecVideoRenderer.java:2388-2390",
+      "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/playback/PlaybackController.java:283-290"
+     ]
+    }
+   ],
+   "missed": [
+    "Shipped release APK exports more than the source manifest shows: AndroidMediaService (MediaSessionService/MediaBrowserService, exported with NO permission, so any app can connect a MediaController to the new player's session) and androidx.compose.ui.tooling.PreviewActivity (exported with NO permission, because ui-tooling is an implementation dependency). Neither plays an item by id. Evidence: binary manifest of jellyfin-androidtv-v0.20.2-release.apk; playback/media3/session/src/main/AndroidManifest.xml; playback/media3/session/src/main/kotlin/AndroidMediaService.kt:6-10; gradle/libs.versions.toml:141-145.",
+    "Server remote-control commands fail silently: POST /Sessions/{id}/Playing returns 204 even when the app has no open WebSocket (WebSocketController.SendMessage returns CompletedTask; jellyfin@v12.4 Emby.Server.Implementations/Session/WebSocketController.cs:98-119, SessionManager.cs:1325-1334), and the SDK closes the socket when no subscriptions remain (jellyfin-sdk-kotlin@v1.8.12 SocketApi.kt:13). The harness must check SupportsRemoteControl before sending and confirm NowPlayingItem afterwards.",
+    "Remote PAUSE, UNPAUSE and PLAY_PAUSE all toggle (SocketHandler.kt:203), and the PlayRequest's playCommand is ignored (SocketHandler.kt:173-185), so the harness must track pause state itself.",
+    "TranscodingInfo is cleared on every start/progress report whose PlayMethod is not Transcode (jellyfin@v12.4 SessionManager.cs:779-782, 921-924). For remux (DirectStream) sessions it is intermittent, so PlayState.PlayMethod should be the primary play-method baseline.",
+    "WangFin's server DeviceId will differ from upstream's when it is signed with a different key: DeviceId comes from ANDROID_ID (jellyfin-sdk-kotlin@v1.8.12 AndroidDevice.kt:24-32), which is unique per app-signing key, user and device (https://developer.android.com/reference/android/provider/Settings.Secure#ANDROID_ID). ApplicationVersion is just versionName (AppModule.kt:93), so it cannot tell apart two WangFin builds of the same tag.",
+    "Build hazard: without the jellyfin.version property or the JELLYFIN_VERSION env var, versionName falls back to 0.0.0-dev.1 and versionCode to 1 (buildSrc VersionUtils.kt:13-16, Properties.kt:6-11). Installing that over an installed release is a downgrade and fails without -d.",
+    "Replacing an installed package requires the same signing certificate (AOSP 11 PackageManagerService.java:17403-17429, INSTALL_FAILED_UPDATE_INCOMPATIBLE). If WangFin kept applicationId org.jellyfin.androidtv it could not replace the upstream-signed app without an uninstall that loses data. A distinct applicationId avoids this.",
+    "Using a dedicated test user on the Shield clashes with auto-login: autoLoginUserBehavior defaults to LAST_USER (auth/store/AuthenticationPreferences.kt:16). Switching the Shield to a test user changes who it logs in as afterwards, unless the harness switches back.",
+    "Remembered track selections: RememberAudioSelections and RememberSubtitleSelections default to true (jellyfin@v12.4 Entities/User.cs:49-50), and progress reports store the current audio/subtitle index per item (SessionManager.cs:1016-1055). SetAudioStreamIndex/SetSubtitleStreamIndex tests therefore change the user's remembered choices.",
+    "The keyevent path (details page, then Play) on a movie at position 0 requests cinema-mode intros, and cinema mode defaults to true (SdkPlaybackHelper.kt:235-238; UserPreferences.kt:82; FullDetailsFragment.java:1224-1237). The remote PlayNow path (retrieveAndPlay) does not add intros. Whether a stock 12.4 server returns intros is UNVERIFIED.",
+    "EventLogger writes at DEBUG. On AOSP 11 devices liblog lets DEBUG through unless persist.log.tag or log.tag raises the level (system/core/liblog/properties.cpp:276-289; logger_write.cpp:317-322). Shield firmware properties are UNVERIFIED, so check getprop once.",
+    "The new player reads the 'Enable debugging' flag only when the PlaybackManager Koin singleton is created (PlaybackModule.kt:55,78), so the process must restart before EventLogger is attached to it. The legacy player reads the flag for every VideoManager (VideoManager.java:106).",
+    "`dumpsys rollback` exists in AOSP 11: Context.ROLLBACK_SERVICE=\"rollback\" (Context.java:4504), published by RollbackManagerService.java:40, with dump() at RollbackManagerServiceImpl.java:1227. adb passes --enable-rollback through to `cmd package install` (system/core/adb/client/adb_install.cpp:217-225)."
+   ]
+  }
+ }
+]

@@ -1,0 +1,408 @@
+{
+ "research": {
+  "summary": "Switching profiles can be close to instant in a WangFin fork, and the stock Jellyfin 12.4 server already supports it. The app saves an access token for each profile on the TV, never the password. The server never expires these tokens. Signing in as profile B does not cancel profile A's token, even from the same device ID: since server 10.9, the server only cancels earlier tokens of the same user on the same device ID. The stock app also gives every user their own device ID anyway: SHA-1 of the Android ID plus the user's ID or name.\n\nThe slow part is the app's own flow, not the server. To switch today you go Home toolbar avatar \u2192 the full startup/sign-in screen (the current profile sits first in the default \"last used\" order, so the cards move after every switch) \u2192 splash \u2192 the main screen is rebuilt. That is about 5 or more remote presses and two full-screen reloads. Switching itself is cheap: swap the token in the shared API client (the live server connection reconnects on its own), fetch GET /Users/Me twice, which is redundant, fetch 2 display-preference sets one after the other, re-send device capabilities, and reload Home.\n\nWhat a fork needs:\n- Sign each profile in once on each TV, by password or Quick Connect.\n- Keep the per-user device ID.\n- Add a picker overlay with a fixed profile order and faces from the unauthenticated GET /UserImage.\n- Call the app's existing switch function directly, skipping the startup screens, then do the post-login steps and rebuild Home.\n- Show a clear \"needs re-sign-in\" state when a token fails, instead of dropping to the password screen.\n\nWhat could go wrong:\n- Tokens are cancelled on server-side events: a password change, disabling or deleting the user, deleting the TV in Dashboard \u2192 Devices, device-access policy changes, and the sign-out endpoint.\n- Tokens are stored as plain JSON and are listed in the app's backup rules.\n- A token works from any device ID, so a copied token works anywhere.\n- New users are hidden from login screens by default.\n- Parental access schedules block token use outside the allowed hours.\n- The app has a history of bugs when switching users.\n- Upstream has not accepted fast-switch or PIN features.\n\nSwitch timings were not measured.",
+  "versions_checked": [
+   "jellyfin/jellyfin-androidtv@v0.20.2 (commit 9e391bc3, 2026-12-07; newest release, matches installed 0.20.2)",
+   "jellyfin/jellyfin-androidtv@master (commit ffa613c1, 2026-12-20): auth/, ui/startup/, MainToolbar.kt and MainActivity.kt are byte-identical to v0.20.2; only 21 files differ, none of them in the auth or startup code",
+   "jellyfin/jellyfin-sdk-kotlin@v1.8.12 (the SDK version pinned by both v0.20.2 and master in gradle/libs.versions.toml:32)",
+   "jellyfin/jellyfin@v12.4 (commit 83d0d0e7, SharedVersion.cs AssemblyVersion 12.4.0; newest release 2026-10-26, matches the reported 12.4.0)",
+   "jellyfin/jellyfin SessionManager.cs at v10.7.7, v10.8.13, v10.9.11, v10.10.7, v10.11.11, v12.0 (fetched with gh api for history comparison)",
+   "jellyfin/jellyfin-web@v12.4 src/strings/en-us.json (dashboard labels)",
+   "developer.android.com Settings.Secure#ANDROID_ID reference (fetched 2026-12-20)",
+   "GitHub issues/PRs: jellyfin-androidtv #712, #4969, #4225, #5506, #6090, #6091, #6092, #3509; jellyfin/jellyfin #18970; org discussion jellyfin #11194"
+  ],
+  "findings": [
+   {
+    "claim": "The Android TV app stores one access token per user (never the password) in a plaintext JSON file, authentication_store.json, in the app's private files dir. Layout: version 2 \u2192 servers{id \u2192 {name, address, version, ..., users{userId \u2192 {name, last_used, image_tag, access_token}}}}. Every save is an atomic write with fsync. There is no encryption: the repo has no EncryptedFile, EncryptedSharedPreferences or androidx.security. Auto-login settings live separately in SharedPreferences named \"authentication\".",
+    "evidence": [
+     "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/auth/store/AuthenticationStore.kt:27-34 (doc comment: 'Stores servers with users inside, including access tokens... JSON file located in the applications data directory'; path filesDir/authentication_store.json), :66-74 (version 2), :102-106 (encodeToStream + fd.sync + finishWrite)",
+     "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/auth/model/AuthenticationStoreUser.kt:11-16 (fields name, last_used, image_tag, access_token)",
+     "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/auth/store/AuthenticationPreferences.kt:11-26 (SharedPreferences 'authentication')",
+     "grep for BackupAgent|EncryptedFile|EncryptedSharedPreferences|androidx.security over the v0.20.2 tree: no matches"
+    ],
+    "status": "VERIFIED",
+    "implication": "The device already keeps a valid token for every profile that has signed in once, so switching needs no password storage and no network login. The tokens are bearer secrets kept unencrypted in app storage."
+   },
+   {
+    "claim": "The backup rules include authentication_store.json. A comment says 'Stored servers & users (without access tokens)', but no backup agent or stripping code exists, so the file goes into full-backup, cloud-backup and device-transfer with live tokens inside. Separately, the rules name the auth SharedPreferences 'AuthenticationPreferences', but the real file is named 'authentication'.",
+    "evidence": [
+     "jellyfin-androidtv@v0.20.2:app/src/main/AndroidManifest.xml:47-51 (allowBackup=true, dataExtractionRules=@xml/backup_rules, fullBackupContent=@xml/backup_content)",
+     "jellyfin-androidtv@v0.20.2:app/src/main/res/xml/backup_content.xml and backup_rules.xml (include domain=file path=authentication_store.json with the 'without access tokens' comment)",
+     "No backupAgent in the manifest and no BackupAgent class in the tree (grep)",
+     "AuthenticationStoreUser.access_token is serialized (AuthenticationStore.kt Json{encodeDefaults=true})"
+    ],
+    "status": "INFERRED",
+    "implication": "If the Shield backs up app data (UNVERIFIED for Shield TV), a restored or transferred copy carries working tokens. WangFin should exclude the file from backups or strip the tokens."
+   },
+   {
+    "claim": "How the device ID is chosen: the SDK's androidDevice() uses Settings.Secure.ANDROID_ID plus the device name. The app then makes a per-user ID: hex SHA-1 of \"<ANDROID_ID>+<user>\". The hashed input differs by path: the live session uses the user ID (UUID), password login uses the typed username, Quick Connect setup uses a random UUID per attempt, and the final Quick Connect token fetch sends the unhashed ID. The reason: PR #712 (2021) added the hash 'to prevent the server from trashing other sessions with the same device id'. A maintainer said on 2025-09-28: 'The device ids need to be unique for each user to make our multi-user support work.' On Android 8+, ANDROID_ID is unique per app-signing key, user and device.",
+    "evidence": [
+     "jellyfin-sdk-kotlin@v1.8.12:jellyfin-core/src/androidMain/kotlin/org/jellyfin/sdk/android/AndroidDevice.kt:24-33",
+     "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/util/sdk/DeviceInfoExtensions.kt:7-17",
+     "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/di/AppModule.kt:81 (defaultDeviceInfo = androidDevice)",
+     "jellyfin-androidtv@v0.20.2:.../auth/repository/SessionRepository.kt:138 (forUser(it.userId))",
+     "jellyfin-androidtv@v0.20.2:.../auth/repository/AuthenticationRepository.kt:84 (forUser(username)), :102 (unhashed defaultDeviceInfo for Quick Connect)",
+     "jellyfin-androidtv@v0.20.2:.../ui/startup/UserLoginViewModel.kt:84-90 (forUser(UUID.randomUUID()) for initiateQuickConnect)",
+     "https://github.com/jellyfin/jellyfin-androidtv/pull/712 (AuthenticationDevice.kt comment)",
+     "https://github.com/jellyfin/jellyfin-androidtv/issues/4969 (nielsvanvelzen comment 2025-09-28)",
+     "https://developer.android.com/reference/android/provider/Settings.Secure#ANDROID_ID ('unique to each combination of app-signing key, user, and device... may change if a factory reset is performed... or if an APK signing key changes')"
+    ],
+    "status": "VERIFIED",
+    "implication": "WangFin, signed with its own key, gets a different ANDROID_ID from the official app, so the two never share device IDs on the same Shield. The ID the token was created under never matches the ID the app sends afterwards. The server does not care (see the token-validation finding), but the dashboard's device list will not match live sessions. A factory reset or signing-key change gives new device IDs but does not cancel existing tokens."
+   },
+   {
+    "claim": "On server 12.4, signing in as user B with the same device ID does NOT cancel user A's token. Login looks up existing token rows by BOTH device ID AND user ID, logs out only those (the same user's earlier tokens on that device ID), and creates a new row with a fresh token. Older servers differed: up to 10.8.13 a login cancelled every other user's token on that device ID. From 10.9.11 onward only the same user's tokens are cancelled. One cross-user side effect remains: logging out a token row ends every live in-memory session with that device ID, whatever the user, though the other users' tokens stay valid. Since 12.0 the session key includes the user ID; on 10.10.x and 10.11.x it was app name + device ID only.",
+    "evidence": [
+     "jellyfin@v12.4:Emby.Server.Implementations/Session/SessionManager.cs:1784-1813 (GetAuthorizationToken: DeviceQuery{DeviceId, UserId} \u2192 Logout each \u2192 CreateDevice)",
+     "jellyfin@v12.4:Emby.Server.Implementations/Session/SessionManager.cs:1836-1859 (Logout(Device): DeleteDevice, then ReportSessionEnded for all Sessions whose DeviceId matches, no user filter)",
+     "jellyfin@v12.4:Jellyfin.Server.Implementations/Devices/DeviceManager.cs:146-167 (GetDevices applies UserId, DeviceId and AccessToken filters)",
+     "jellyfin@v10.8.13:Emby.Server.Implementations/Session/SessionManager.cs:1541-1580 (allExistingForDevice by DeviceId only; logout of all non-matching tokens; reuse of the same user's existing token)",
+     "jellyfin@v10.9.11:Emby.Server.Implementations/Session/SessionManager.cs:1518-1530 (query DeviceId + UserId)",
+     "jellyfin@v12.4:Emby.Server.Implementations/Session/SessionManager.cs:478-482 (GetSessionKey = appName + deviceId + userId, with comment); jellyfin@v10.11.11 same file:486-487 and v10.10.7:439-440 (appName + deviceId)"
+    ],
+    "status": "VERIFIED",
+    "implication": "On the owner's 12.4 server, holding three tokens at once on one TV is safe even with a shared device ID. Keeping per-user device IDs still makes sense: it keeps the profiles' sessions and device rows apart, and stops one profile's re-login or a dashboard device deletion from ending another profile's session."
+   },
+   {
+    "claim": "Token validation and lifetime on 12.4: a token is a Device database row whose AccessToken is a GUID string. A request is authenticated by looking up the row by token alone. The device ID sent in the request is never compared with the row's ID; it is only filled in when missing. The last-activity date is refreshed when more than 3 minutes old. Tokens have no expiry field and no cleanup task. Only the session manager, device manager, Devices and User controllers, and the device-access host touch device rows. Tokens are cancelled by:\n- user deletion\n- password change (all tokens except the caller's)\n- disabling the user\n- the admin deleting a device in the Dashboard (all users' tokens with that device ID)\n- device-access policy changes that disallow the device\n- POST /Sessions/Logout\n- the same user logging in again with the same device ID\nThe app's own 'Sign out' and 'Remove' only change the local store; the app never calls the server's logout endpoint.",
+    "evidence": [
+     "jellyfin@v12.4:src/Jellyfin.Database/Jellyfin.Database.Implementations/Entities/Security/Device.cs:21-36, 100 (AccessToken = Guid.NewGuid().ToString(\"N\"); no expiry property)",
+     "jellyfin@v12.4:Jellyfin.Server.Implementations/Security/AuthorizationContext.cs:132-135 (lookup by AccessToken), :146-149 (DeviceId filled only if blank), :180-184 (DateLastActivity)",
+     "jellyfin@v12.4:Jellyfin.Api/Controllers/UserController.cs:163 (DeleteUser \u2192 RevokeUserTokens), :315 (password change \u2192 RevokeUserTokens except the current token), :451 (disable \u2192 RevokeUserTokens)",
+     "jellyfin@v12.4:Jellyfin.Api/Controllers/DevicesController.cs:128-148 (DeleteDevice logs out every token row with that DeviceId)",
+     "jellyfin@v12.4:Jellyfin.Server.Implementations/Users/DeviceAccessHost.cs:80-91 (logout of devices the user may no longer access)",
+     "jellyfin@v12.4:Jellyfin.Api/Controllers/SessionController.cs:427-434 (POST /Sessions/Logout)",
+     "jellyfin-androidtv@v0.20.2:.../auth/repository/AuthenticationRepository.kt:197-204 (logout only sets accessToken=null locally); grep shows no reportSessionEnded or logout API call in the app"
+    ],
+    "status": "VERIFIED",
+    "implication": "Tokens stay valid until an admin or the user does one of the listed things, which is what makes the per-profile token approach durable. Two side effects: a stolen token works from any device, and 'Sign out' in the stock app leaves orphaned, still-valid rows on the server."
+   },
+   {
+    "claim": "The stock 'switch user' flow:\n1. Home (or Search) toolbar avatar button: clears the audio queue, destroys the current session, starts the startup screen with the splash hidden, and closes the main screen.\n2. The startup screen finds no session and shows the last server's user cards: stored users plus GET /Users/Public, in a horizontal grid.\n3. Picking a card tries automatic sign-in. With a stored token it signs in with the token; without one it opens the login screen, with Quick Connect shown by default.\n4. Once a session exists the startup screen shows the splash, waits for the current user, then starts the main screen again.\nPress count from the Home top row (an estimate, not tested on a TV): Up (the toolbar's focus restorer lands on the Home button), Left (avatar), OK, Right\u00d7k, OK, so 5 or more presses plus two full-screen transitions. The default sort is 'last used', so the profile just left is first and positions change after every switch. The toolbar exists only on Home and Search.",
+    "evidence": [
+     "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/shared/toolbar/MainToolbar.kt:89-92 (focusRestorer), :99-120 (avatar onClick), :127-131 (focusRequester on the center group)",
+     "jellyfin-androidtv@v0.20.2:.../ui/home/HomeFragment.kt:50 and ui/search/SearchFragment.kt:74 (the only MainToolbar uses)",
+     "jellyfin-androidtv@v0.20.2:.../ui/startup/StartupActivity.kt:110-135, :137-189",
+     "jellyfin-androidtv@v0.20.2:.../ui/startup/fragment/ServerFragment.kt:73-100 (onItemPressed; RequireSignInState \u2192 UserLoginFragment), :103-113",
+     "jellyfin-androidtv@v0.20.2:app/src/main/res/layout/fragment_server.xml:40-52 (HorizontalGridView)",
+     "jellyfin-androidtv@v0.20.2:.../ui/startup/StartupViewModel.kt:36-42, 49-59 (sort by lastUsed, merge with public users)",
+     "jellyfin-androidtv@v0.20.2:.../auth/store/AuthenticationPreferences.kt (sort_by default LAST_USE)",
+     "jellyfin-androidtv@v0.20.2:.../ui/startup/fragment/UserLoginFragment.kt:71-72 (Quick Connect is the default unless skipped)"
+    ],
+    "status": "INFERRED",
+    "implication": "The code path is verified; the press count and focus placement are inferred. Most of the delay and presses come from going through the startup screens. A fork can call the same session switch from an overlay instead."
+   },
+   {
+    "claim": "What a switch tears down and rebuilds:\n- Sets the shared API client's base URL, token and per-user device ID. The SDK then reconnects the live server connection (websocket) with the new credentials on its own.\n- Fetches GET /Users/Me in the session switch, then again in the token sign-in step (a redundant second call).\n- Sets the current user and server, and writes the crash-report URL and token.\n- Fetches the 'livetv' and 'usersettings' display preferences one after the other, and clears the library-preferences cache.\n- Refreshes server info (branding and public system info) at most every 10 minutes.\n- Saves the 'last used' data: three fsync'd JSON writes plus two SharedPreferences writes.\n- The startup screen then cancels all background jobs, re-queues the Android TV home-screen channel worker, posts capabilities, resets navigation and starts a new main screen, so Home and the libraries list are fetched fresh (no cache).\nTwo pitfalls:\n- The switch returns false when the target is already the current user, and the token sign-in step turns that into 'sign-in required'.\n- Destroying the session does not clear the API client's credentials.",
+    "evidence": [
+     "jellyfin-androidtv@v0.20.2:.../auth/repository/SessionRepository.kt:90-110 (switchCurrentSession; 92-95 same-user returns false), :112-119 (destroyCurrentSession only nulls the repositories), :121-167 (setCurrentSession), :188-207 (applySession \u2192 ApiClient.update)",
+     "jellyfin-androidtv@v0.20.2:.../auth/repository/AuthenticationRepository.kt:142-162 (authenticateToken: second getCurrentUser at 151; !success \u2192 RequireSignInState), :180-195 (putServer/putUser)",
+     "jellyfin-androidtv@v0.20.2:.../preference/PreferencesRepository.kt:31-38 (sequential, with a note citing jellyfin/jellyfin#5261)",
+     "jellyfin-androidtv@v0.20.2:.../auth/repository/ServerRepository.kt:178-193 and :215-231 (10-minute refresh throttle)",
+     "jellyfin-androidtv@v0.20.2:.../data/eventhandling/SocketHandler.kt:66-95 (updateSession = postCapabilities)",
+     "jellyfin-sdk-kotlin@v1.8.12:jellyfin-api-okhttp/src/jvmMain/kotlin/org/jellyfin/sdk/api/okhttp/OkHttpClient.kt:62-72 (update \u2192 notifyApiClientUpdate)",
+     "jellyfin-sdk-kotlin@v1.8.12:jellyfin-api/src/commonMain/kotlin/org/jellyfin/sdk/api/sockets/DefaultSocketApi.kt:271-298, 313-325 (reconnect when credentials change)",
+     "jellyfin-androidtv@v0.20.2:.../data/repository/UserViewsRepository.kt:20-28 (cold flow, no cache)"
+    ],
+    "status": "VERIFIED",
+    "implication": "A fast switch needs: the session switch call, the post-login steps (capabilities, channel worker, stopping playback), and a rebuild of Home. Dropping the duplicate GET /Users/Me saves one round trip. Running the two preference fetches in parallel is warned against in the code. An in-place switcher must treat 'same user' as a no-op."
+   },
+   {
+    "claim": "Auto-login settings:\n- 'Automatic sign in' (DISABLED / LAST_USER (default) / SPECIFIC_USER with stored server and user IDs).\n- 'Sort accounts by' (LAST_USE (default) / ALPHABETICAL).\n- 'Always ask for credentials' (default off). When on, it ignores stored tokens and requires a sign-in every time. It is hidden in settings opened from the login screen 'because that could allow a kid to disable the function'.\nThe session is restored at process start. When the main screen is stopped (the user leaves the app), the session is destroyed if auto sign-in is DISABLED or 'always ask' is on. With DISABLED you therefore get the user picker every time you come back: the stock app's closest thing to 'Who's watching?'. Local settings such as theme and max bitrate are device-wide shared preferences shared by all profiles. Home sections and skip lengths are per-user and stored on the server (DisplayPreferences 'usersettings', client 'emby').",
+    "evidence": [
+     "jellyfin-androidtv@v0.20.2:.../auth/store/AuthenticationPreferences.kt:14-25",
+     "jellyfin-androidtv@v0.20.2:.../preference/constant/UserSelectBehavior.kt; auth/model/AuthenticationSortBy.kt",
+     "jellyfin-androidtv@v0.20.2:.../auth/repository/SessionRepository.kt:66-88 (restoreSession)",
+     "jellyfin-androidtv@v0.20.2:.../SessionInitializer.kt:15-24 (restore at startup)",
+     "jellyfin-androidtv@v0.20.2:.../ui/browsing/MainActivity.kt:108-117 (onStop \u2192 restoreSession(destroyOnly=true)), :91-100 (validateAuthentication sends back to the startup screen)",
+     "jellyfin-androidtv@v0.20.2:.../auth/repository/AuthenticationRepository.kt:70-81 (alwaysAuthenticate \u2192 RequireSignInState)",
+     "jellyfin-androidtv@v0.20.2:.../ui/settings/screen/authentication/SettingsAuthenticationScreen.kt:55-89, 112-127",
+     "jellyfin-androidtv@v0.20.2:app/src/main/res/values/strings.xml:371, 410-411",
+     "jellyfin-androidtv@v0.20.2:.../preference/UserPreferences.kt:37-38 (getDefaultSharedPreferences); preference/UserSettingPreferences.kt:9-30"
+    ],
+    "status": "VERIFIED",
+    "implication": "A stock 'Who's watching?' on launch is just Automatic sign in = Disabled. Exactly which TV events stop the main screen (system screensaver, CEC standby) is UNVERIFIED. A fork can add per-profile local settings if wanted; today they are shared."
+   },
+   {
+    "claim": "Quick Connect on 12.4:\n- On by default (QuickConnectAvailable = true).\n- The TV starts a request and gets a 6-digit code; requests expire after 10 minutes.\n- A signed-in session approves the code for its own user. Approving for another user needs an admin.\n- On approval, the server logs in directly, with no password, using the device ID the TV sent when it started the request.\n- The Android TV app starts each request with a random-UUID-based device ID. So every Quick Connect login creates a new token row with a unique device ID, and earlier Quick Connect tokens for that user are never cancelled automatically.",
+    "evidence": [
+     "jellyfin@v12.4:MediaBrowser.Model/Configuration/ServerConfiguration.cs:83",
+     "jellyfin@v12.4:Emby.Server.Implementations/QuickConnect/QuickConnectManager.cs:26 (CodeLength 6), :31 (Timeout 10 min), :72-95 (TryConnect stores the caller's DeviceId), :136-170 (AuthorizeRequest \u2192 AuthenticateDirect with result.DeviceId), :173-184",
+     "jellyfin@v12.4:Jellyfin.Api/Controllers/QuickConnectController.cs:104-120; Jellyfin.Api/Helpers/RequestHelpers.cs:67-85 (another user's id requires admin)",
+     "jellyfin-androidtv@v0.20.2:.../ui/startup/UserLoginViewModel.kt:84-90"
+    ],
+    "status": "VERIFIED",
+    "implication": "Quick Connect is the no-typing way to put each profile on each TV once: approve the code from a phone signed in as that profile. Repeating it leaves extra token rows that never expire."
+   },
+   {
+    "claim": "Passwordless users and login-screen settings:\n- The server accepts an empty password when the user has none.\n- Administrators cannot have an empty password.\n- UserDto.HasPassword is marked obsolete ('This information is no longer provided'), the server never sets it, and it defaults to true, so a client cannot tell that a user has no password.\n- New users get IsHidden = true by default ('Hide this user from login screens'). GET /Users/Public (no auth) leaves out hidden users, disabled users, users not allowed on the requesting device, and, for remote callers, users without remote access.\n- Parental access schedules are checked at login AND on every request under the default authorization policy (admins exempt).\n- MaxActiveSessions is checked only at login.",
+    "evidence": [
+     "jellyfin@v12.4:Jellyfin.Server.Implementations/Users/DefaultAuthenticationProvider.cs:61-68",
+     "jellyfin@v12.4:Jellyfin.Server.Implementations/Users/UserManager.cs:438-441",
+     "jellyfin@v12.4:MediaBrowser.Model/Dto/UserDto.cs:54-66 (Obsolete HasPassword / HasConfiguredPassword)",
+     "jellyfin@v12.4:Jellyfin.Data/UserEntityExtensions.cs:187-191 (IsHidden true in AddDefaultPermissions); MediaBrowser.Model/Users/UserPolicy.cs:18",
+     "jellyfin@v12.4:Jellyfin.Api/Controllers/UserController.cs:107-118 (GetPublicUsers), :602-647 (filters)",
+     "jellyfin-web@v12.4:src/strings/en-us.json:1360-1361 ('Hide this user from login screens')",
+     "jellyfin@v12.4:Jellyfin.Server.Implementations/Users/UserManager.cs:623-649 (disabled / remote / schedule checks at login)",
+     "jellyfin@v12.4:Jellyfin.Api/Auth/DefaultAuthorizationPolicy/DefaultAuthorizationHandler.cs:66-85; Jellyfin.Server/Extensions/ApiServiceCollectionExtensions.cs:65-68 (default policy validates the parental schedule)",
+     "jellyfin@v12.4:Emby.Server.Implementations/Session/SessionManager.cs:1754-1760 (MaxActiveSessions at login)"
+    ],
+    "status": "VERIFIED",
+    "implication": "A WangFin picker should be built from stored users (as the stock app does), not /Users/Public: the profiles are probably hidden by default (the owner's server was not checked). A profile switched to outside its schedule will fail on its token request (403). The stock app then shows the sign-in screen, which a fork should replace with a clear message."
+   },
+   {
+    "claim": "Profile pictures: GET /UserImage?userId=<id>&tag=<PrimaryImageTag>&format= needs no sign-in (no [Authorize]; userId is required when unauthenticated). It returns 404 when the user has no profile picture. Quality is fixed at 90 and there are no resize parameters. UserDto.PrimaryImageTag holds the image's cache tag. The older /Users/{userId}/Images/{imageType} routes also exist. The app saves image_tag for each stored user and builds the URL with the SDK's getUserImageUrl.",
+    "evidence": [
+     "jellyfin@v12.4:Jellyfin.Api/Controllers/ImageController.cs:1475-1526 (GetUserImage), :1555-1579 (legacy route)",
+     "jellyfin@v12.4:Jellyfin.Server.Implementations/Users/UserManager.cs:463 (PrimaryImageTag)",
+     "jellyfin-androidtv@v0.20.2:.../auth/repository/AuthenticationRepository.kt:206-216 (getUserImageUrl via JellyfinImageSource.USER)",
+     "jellyfin-androidtv@v0.20.2:.../util/apiclient/JellyfinImage.kt:31 (imageApi.getUserImageUrl)"
+    ],
+    "status": "VERIFIED",
+    "implication": "The picker can show faces without any session, and can cache them by tag. Profiles without a picture need a fallback (the stock ProfilePicture shows an icon)."
+   },
+   {
+    "claim": "Upstream status:\n- There is no fast-switch or 'Who's watching' feature upstream.\n- PR #5506 added a UserId launch parameter that called the session switch directly (for Home Assistant/ADB profile buttons). It was closed unmerged on 2026-04-18 under Jellyfin's LLM policy, not for technical reasons.\n- PIN-lock PRs #6091 and #6092 were closed unmerged. #6092 depended on the server PIN PR jellyfin/jellyfin#18970, which is still open, and was closed as invalid: 'API's not part of the SDK cannot be used'.\n- PR #6090 (merged 2026-12-20, after 0.20.2, now in master) fixed the in-app screensaver never restarting after a user switch: its timer was tied to the first main screen.\n- Earlier switch bugs: crashes when switching during music (#1519, #1848, #2923) and a websocket request loop (#4225).",
+    "evidence": [
+     "https://github.com/jellyfin/jellyfin-androidtv/pull/5506",
+     "https://github.com/jellyfin/jellyfin-androidtv/pull/6091 ; https://github.com/jellyfin/jellyfin-androidtv/pull/6092",
+     "https://github.com/jellyfin/jellyfin/pull/18970 (state open, not merged as of 2026-12-20)",
+     "https://github.com/jellyfin/jellyfin-androidtv/pull/6090 (merged_at 2026-12-20T09:51:14Z; master's InteractionTrackerViewModel.kt now uses ProcessLifecycleOwner.lifecycleScope)",
+     "https://github.com/jellyfin/jellyfin-androidtv/issues/4225",
+     "https://github.com/orgs/jellyfin/discussions/11194 (user request 'Quick switch between users', 2024-03-21)"
+    ],
+    "status": "VERIFIED",
+    "implication": "WangFin would maintain this feature itself. The rejected PR #5506 shows that switching straight to a stored-token profile works with existing app code. The bug history shows the risk: state outlives a switch unless the main screen is rebuilt."
+   },
+   {
+    "claim": "What a near-instant switch needs on a stock 12.4 server:\n1. Sign each profile in once on each TV (password or Quick Connect) and keep the token. It never expires and is not affected by other profiles signing in.\n2. Keep the per-user device ID. Ideally also hash the user ID for password logins instead of the typed username, so a re-login replaces that profile's old token row.\n3. Add a picker overlay reachable in one press from anywhere (and optionally at app launch): stored users in a fixed order, faces from /UserImage.\n4. On select, call the session switch directly (skipping the startup screens and splash), then do the post-login steps (capabilities, channel worker, stop or clear playback) and rebuild the main screen or reset navigation to Home so per-user data is fetched fresh. Remove the duplicate GET /Users/Me.\n5. Treat 401 or 403 as 'profile needs re-sign-in' and offer Quick Connect or password.\n6. Optionally add a local PIN, since tokens bypass passwords.",
+    "evidence": [
+     "Composite of the findings above: SessionRepository.kt:90-167; StartupActivity.kt:137-189; SessionManager.cs:1784-1813; AuthorizationContext.cs:132-184; ImageController.cs:1475-1526; PR #5506 approach",
+     "Switch latency on Shield TV Pro 2019: UNVERIFIED (not measured; needs on-device timing)"
+    ],
+    "status": "INFERRED",
+    "implication": "The minimum per switch is a local token swap, about 4-5 server calls, and a Home reload. Profile order stays stable for muscle memory, and there is no password entry after first setup."
+   },
+   {
+    "claim": "Risks for a token-per-profile picker:\n- Revocation: changing a profile's password (e.g. in the web UI) cancels that profile's tokens on both TVs except the one used to make the change. So do disabling or deleting the user, deleting the TV entry under Dashboard \u2192 Devices (all profiles that share that device ID), and device-access policy changes.\n- No sign-in on switch: anyone at the TV can open any stored profile. The stock 'Always ask for credentials' toggle defeats fast switching entirely.\n- Bearer tokens: stored as plain JSON and included in the backup rules. The server ignores the device ID when checking a token, so a copied token works from anywhere.\n- Shared settings: device-level settings are shared across profiles.\n- Stale state: anything that outlives a switch (the screensaver timer, playback queues) can leak between profiles unless the main screen is rebuilt.\n- Launcher content: the Android TV home-screen channels show the current profile's items until the worker re-runs.\n- Schedules and hidden users: parental schedules turn switches into 403s; hidden profiles do not appear in /Users/Public.\n- Orphaned rows: stock 'Sign out' leaves valid token rows on the server.",
+    "evidence": [
+     "jellyfin@v12.4:Jellyfin.Api/Controllers/UserController.cs:163, :315, :451; DevicesController.cs:128-148; DeviceAccessHost.cs:80-91",
+     "jellyfin@v12.4:Jellyfin.Server.Implementations/Security/AuthorizationContext.cs:132-149",
+     "jellyfin-androidtv@v0.20.2:app/src/main/res/xml/backup_rules.xml; AuthenticationStore.kt:27-34",
+     "jellyfin-androidtv@v0.20.2:.../preference/UserPreferences.kt:37-38",
+     "https://github.com/jellyfin/jellyfin-androidtv/pull/6090",
+     "jellyfin-androidtv@v0.20.2:.../ui/startup/StartupActivity.kt:146-154 and ui/browsing/MainActivity.kt:111 (LeanbackChannelWorker re-enqueue)",
+     "jellyfin@v12.4:DefaultAuthorizationHandler.cs:81-85; UserEntityExtensions.cs:191",
+     "jellyfin-androidtv@v0.20.2:.../auth/repository/AuthenticationRepository.kt:197-204"
+    ],
+    "status": "INFERRED",
+    "implication": "Each risk follows from verified code; the combined assessment is an inference. A fork should rebuild the main screen on every switch, guard adult profiles with a local PIN if needed, exclude tokens from backups, and show a re-sign-in path rather than failing silently."
+   }
+  ],
+  "open_questions": [
+   "How long a switch actually takes on a Shield TV Pro 2019 (stock flow versus a direct switch) has not been measured.",
+   "Whether the Shield's Android TV backs up this app's data (and the tokens in authentication_store.json) to the cloud or during device transfer is UNVERIFIED.",
+   "Which events stop the main screen on the Shield (system screensaver, HDMI-CEC standby, the Home button) is UNVERIFIED. It decides how often 'Automatic sign in = Disabled' shows the picker.",
+   "The owner's server settings were not checked (off-limits): whether the three profiles are hidden from login screens, have passwords or PINs, use parental schedules, have device restrictions, or whether Quick Connect is on.",
+   "Whether the three profiles are already stored with tokens on each TV, and how many orphaned token rows earlier sign-ins and Quick Connect logins left in Dashboard \u2192 Devices, is unknown.",
+   "Rebuilding only Home inside the existing main screen, instead of restarting it, may leave per-user state behind (playback controllers, background-image service, LiveTV caches); that needs a code audit beyond this pass."
+  ]
+ },
+ "verify": {
+  "verdicts": [
+   {
+    "index": 0,
+    "verdict": "confirmed",
+    "correction": "Accurate. The model fields, version 2 layout, filesDir path, AtomicFile write with fd.sync and the 'authentication' SharedPreferences all match. A grep of the v0.20.2 tree for EncryptedFile, EncryptedSharedPreferences, androidx.security, security-crypto and BackupAgent finds nothing (the only 'keystore' hits are release-signing config in app/build.gradle.kts). Missed detail: the active profile's token is also copied in plaintext into a second SharedPreferences file, 'telemetry', key server_token, on every session switch (see missed facts).",
+    "evidence": [
+     "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/auth/store/AuthenticationStore.kt:27-35 (doc comment, filesDir.resolve(\"authentication_store.json\"), AtomicFile), :66-74, :102-106",
+     "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/auth/model/AuthenticationStoreUser.kt:11-16",
+     "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/auth/store/AuthenticationPreferences.kt:11-26 (getSharedPreferences(\"authentication\"))",
+     "grep -rniE 'BackupAgent|EncryptedFile|EncryptedSharedPreferences|androidx.security|security-crypto|Keystore' over *.kt/*.kts/*.toml/*.xml/*.java in v0.20.2: only app/build.gradle.kts:34-42 signing config"
+    ]
+   },
+   {
+    "index": 1,
+    "verdict": "confirmed",
+    "correction": "Correct, with two refinements. (1) AOSP appends '.xml' to sharedpref include paths that are not directories, so the other sharedpref includes do match their files. Only 'AuthenticationPreferences' matches nothing. Net effect: the auto-login and sort settings (authentication.xml) are NOT backed up, while authentication_store.json, which holds the live tokens, IS. (2) On a device running Android 11 or lower, only fullBackupContent (backup_content.xml) applies; the <device-transfer> section is used only on Android 12+. Which Android version the Shield TV Pro 2019 runs, and whether its backup is turned on, are both UNVERIFIED. The 'telemetry' prefs (the second token copy) are in no include list, so that copy is not backed up. The same rules are unchanged on master.",
+    "evidence": [
+     "jellyfin-androidtv@v0.20.2:app/src/main/AndroidManifest.xml:47-52 (allowBackup=true, dataExtractionRules, fullBackupContent)",
+     "jellyfin-androidtv@v0.20.2:app/src/main/res/xml/backup_content.xml and backup_rules.xml (include file authentication_store.json with comment 'without access tokens'; include sharedpref 'AuthenticationPreferences')",
+     "aosp-mirror/platform_frameworks_base@android11-release:core/java/android/app/backup/FullBackup.java:543-547 ('Special case for sharedpref files (not dirs) also add \".xml\" suffix file')",
+     "https://developer.android.com/identity/data/autobackup ('If you specify an <include> element, the system no longer includes any files by default and backs up only the files specified'; Android 11-or-lower vs 12+ rule sets)",
+     "diff of backup_rules.xml v0.20.2 vs master ffa613c: identical"
+    ]
+   },
+   {
+    "index": 2,
+    "verdict": "confirmed",
+    "correction": "All code references check out. The PR #712 text is in AuthenticationDevice.kt: 'This is neccasary to prevent the server from trashing other sessions with...'. At the time the hash combined the device ID with the username. The 2025-09-28 quote from nielsvanvelzen in #4969 is exact. The ANDROID_ID documentation text is exact: unique per signing key, user and device on API 26+, and may change on factory reset or signing-key change. The DeviceInfoExtensions, StartupActivity, MainToolbar, ServerFragment, MainActivity and auth/ code are byte-identical on master ffa613c, so all of this also holds for master.",
+    "evidence": [
+     "jellyfin-sdk-kotlin@v1.8.12:jellyfin-core/src/androidMain/kotlin/org/jellyfin/sdk/android/AndroidDevice.kt:9-33",
+     "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/util/sdk/DeviceInfoExtensions.kt:7-17",
+     "jellyfin-androidtv@v0.20.2:.../auth/repository/SessionRepository.kt:138; AuthenticationRepository.kt:84, :102; ui/startup/UserLoginViewModel.kt:87",
+     "gh api repos/jellyfin/jellyfin-androidtv/pulls/712/files (AuthenticationDevice.kt patch)",
+     "gh api repos/jellyfin/jellyfin-androidtv/issues/4969/comments (nielsvanvelzen 2025-09-28T07:30:00Z)",
+     "https://developer.android.com/reference/android/provider/Settings.Secure#ANDROID_ID"
+    ]
+   },
+   {
+    "index": 3,
+    "verdict": "partly-wrong",
+    "correction": "The 12.4 behaviour is exactly as described. The version boundary is wrong: the DeviceId+UserId-only logout is already in v10.9.0, not first in 10.9.11. GetAuthorizationToken in v10.9.0 queries DeviceQuery{DeviceId, UserId} and logs out each match. So the accurate statement is: up to 10.8.x a login cancelled other users' tokens on that device ID; from 10.9.0 onward only the same user's tokens are cancelled. The session-key change is confirmed as landing in v12.0 final: v12.0-rc1 still used appName+deviceId, v12.0 uses appName+deviceId+userId.",
+    "evidence": [
+     "jellyfin@v12.4:Emby.Server.Implementations/Session/SessionManager.cs:1784-1813, :1836-1859, :478-482",
+     "jellyfin@v12.4:Jellyfin.Server.Implementations/Devices/DeviceManager.cs:146-167",
+     "jellyfin@v10.8.13:Emby.Server.Implementations/Session/SessionManager.cs:1541-1582 (allExistingForDevice by DeviceId; reissues the same user's existing token)",
+     "jellyfin@v10.9.0:Emby.Server.Implementations/Session/SessionManager.cs:1517-1537 (DeviceQuery{DeviceId, UserId}; logout each)",
+     "jellyfin@v10.10.7 same file:439-440; v10.11.11:486-487 (appName + deviceId); v12.0-rc1:474-475 (appName + deviceId); v12.0:481-482 (+ userId)"
+    ]
+   },
+   {
+    "index": 4,
+    "verdict": "confirmed",
+    "correction": "Accurate. Lookup is by AccessToken alone. DeviceId is filled in only when blank; the Device entity has no expiry field. DeviceManager is the only code that removes rows (via DeleteDevice). Two small omissions: (a) an admin 'Reset password' (ResetPassword=true) goes through a branch that does NOT call RevokeUserTokens, so resetting a password to empty leaves all of that user's tokens valid; (b) the list of code that touches rows also includes AuthorizationContext, which updates DeviceName, AppVersion and DateLastActivity, and the MigrateAuthenticationDb migration. Logout(Device) also writes the revoked token in plaintext to the server log at Information level ('Logging out access token {0}').",
+    "evidence": [
+     "jellyfin@v12.4:src/Jellyfin.Database/Jellyfin.Database.Implementations/Entities/Security/Device.cs:21-36, 100",
+     "jellyfin@v12.4:Jellyfin.Server.Implementations/Security/AuthorizationContext.cs:132-135, 146-149, 180-191",
+     "jellyfin@v12.4:Jellyfin.Api/Controllers/UserController.cs:163, 291-294 (ResetPassword: no revoke), 311-315, 443-452",
+     "jellyfin@v12.4:Jellyfin.Api/Controllers/DevicesController.cs:25 (RequiresElevation), 128-147",
+     "jellyfin@v12.4:Jellyfin.Server.Implementations/Users/DeviceAccessHost.cs:62-94",
+     "jellyfin@v12.4:Jellyfin.Api/Controllers/SessionController.cs:427-434",
+     "jellyfin@v12.4:Emby.Server.Implementations/Session/SessionManager.cs:1840 (LogInformation of the token)",
+     "jellyfin-androidtv@v0.20.2:.../auth/repository/AuthenticationRepository.kt:197-204; ui/startup/fragment/ServerFragment.kt:222-235 (Sign out = local logout; Remove = deleteStoredUser); grep finds no reportSessionEnded or Sessions/Logout call"
+    ]
+   },
+   {
+    "index": 5,
+    "verdict": "confirmed",
+    "correction": "The code path is correct; the press count is an estimate, as labelled. Refinements: (1) NowPlayingComposable sits between the avatar and the Home button in the toolbar's start group, so while audio is playing a Left press from Home may land on it first, adding a press. (2) StartupActivity also clears the audio queue when it finds no session, so the queue is cleared twice. (3) Nothing in the app sets ARG_SKIP_QUICKCONNECT, so the login screen always opens on Quick Connect. (4) The startup intent sets FLAG_ACTIVITY_NO_HISTORY. (5) The stock 'Sort accounts by: Alphabetical' setting already gives a fixed card order (sort by name) with no code change. (6) The picker list is set twice: stored users first, then stored + /Users/Public after a network call.",
+    "evidence": [
+     "jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/ui/shared/toolbar/MainToolbar.kt:89-92, 99-124 (avatar then NowPlayingComposable), 127-131",
+     "jellyfin-androidtv@v0.20.2:.../ui/navigation/ActivityDestinations.kt:19-23",
+     "jellyfin-androidtv@v0.20.2:.../ui/startup/StartupActivity.kt:110-135 (clearAudioQueue at 129), 137-189",
+     "jellyfin-androidtv@v0.20.2:.../ui/startup/fragment/ServerFragment.kt:74-113",
+     "jellyfin-androidtv@v0.20.2:.../ui/startup/fragment/UserLoginFragment.kt:31, 42, 71-72 (ARG_SKIP_QUICKCONNECT is only defined and read; grep finds no writer)",
+     "jellyfin-androidtv@v0.20.2:.../ui/startup/StartupViewModel.kt:36-42, 49-59",
+     "jellyfin-androidtv@v0.20.2:app/src/main/res/layout/fragment_server.xml:40-52"
+    ]
+   },
+   {
+    "index": 6,
+    "verdict": "confirmed",
+    "correction": "Accurate. Refinements: (1) the SDK reconnects the websocket only when there are active subscriptions (_subscriptionCount != 0). SocketHandler subscribes while the process lifecycle is RESUMED, so in practice it does reconnect. (2) The server refresh is also forced when the stored version is below the minimum, and a refresh adds a fourth JSON write (putServer). (3) The pitfalls list misses the most important one: a timeout or any other ApiClientException from GET /Users/Me inside setCurrentSession destroys the session, returns false, and is turned into RequireSignInState. An unreachable or slow server therefore lands on the sign-in screen, not a 'server unavailable' error (see missed facts). (4) The crash-report token write puts the access token into the 'telemetry' prefs.",
+    "evidence": [
+     "jellyfin-androidtv@v0.20.2:.../auth/repository/SessionRepository.kt:90-110, 112-119, 121-167, 188-207",
+     "jellyfin-androidtv@v0.20.2:.../auth/repository/AuthenticationRepository.kt:142-162, 164-195",
+     "jellyfin-androidtv@v0.20.2:.../preference/PreferencesRepository.kt:31-38 (comment cites jellyfin/jellyfin#5261)",
+     "jellyfin-androidtv@v0.20.2:.../auth/repository/ServerRepository.kt:178-193, 208-234",
+     "jellyfin-sdk-kotlin@v1.8.12:jellyfin-api-okhttp/src/jvmMain/kotlin/org/jellyfin/sdk/api/okhttp/OkHttpClient.kt:62-72",
+     "jellyfin-sdk-kotlin@v1.8.12:jellyfin-api/src/commonMain/kotlin/org/jellyfin/sdk/api/sockets/DefaultSocketApi.kt:271-299, 313-325",
+     "jellyfin-androidtv@v0.20.2:.../data/eventhandling/SocketHandler.kt:58-64, 66-96; data/repository/UserViewsRepository.kt:20-28"
+    ]
+   },
+   {
+    "index": 7,
+    "verdict": "confirmed",
+    "correction": "Accurate. Extra caveat for using 'Automatic sign in = Disabled' as Who's watching: MainActivity.onStop runs restoreSession(destroyOnly=true). Any full-screen activity that covers MainActivity therefore destroys the session, including the app's own ExternalPlayerActivity, declared as a separate activity in the manifest. Returning then bounces to the picker via validateAuthentication. That consequence is inferred from code and not tested on a device. Whether the Shield's system screensaver or CEC standby triggers onStop is still UNVERIFIED.",
+    "evidence": [
+     "jellyfin-androidtv@v0.20.2:.../auth/store/AuthenticationPreferences.kt:14-25",
+     "jellyfin-androidtv@v0.20.2:.../auth/repository/SessionRepository.kt:66-88",
+     "jellyfin-androidtv@v0.20.2:.../SessionInitializer.kt:15-24",
+     "jellyfin-androidtv@v0.20.2:.../ui/browsing/MainActivity.kt:81-100, 108-117",
+     "jellyfin-androidtv@v0.20.2:app/src/main/AndroidManifest.xml:132 (ExternalPlayerActivity); ui/navigation/ActivityDestinations.kt:11",
+     "jellyfin-androidtv@v0.20.2:.../ui/settings/screen/authentication/SettingsAuthenticationScreen.kt:55-89, 112-127",
+     "jellyfin-androidtv@v0.20.2:app/src/main/res/values/strings.xml:371-373, 410-411",
+     "jellyfin-androidtv@v0.20.2:.../preference/UserPreferences.kt:37-38, 56; preference/UserSettingPreferences.kt:9-30"
+    ]
+   },
+   {
+    "index": 8,
+    "verdict": "confirmed",
+    "correction": "Accurate. Addition: AuthorizeRequest calls SessionManager.AuthenticateDirect (enforcePassword=false). That path skips UserManager.AuthenticateUser, so the disabled-account, remote-access and parental-schedule checks are NOT made when the token is issued. Only CanAccessDevice and MaxActiveSessions apply. A schedule still blocks later requests through the per-request policy.",
+    "evidence": [
+     "jellyfin@v12.4:MediaBrowser.Model/Configuration/ServerConfiguration.cs:83",
+     "jellyfin@v12.4:Emby.Server.Implementations/QuickConnect/QuickConnectManager.cs:26, 31, 72-95, 136-170, 173-184, 198-201 (AddMinutes(-Timeout))",
+     "jellyfin@v12.4:Jellyfin.Api/Controllers/QuickConnectController.cs:104-120; Jellyfin.Api/Helpers/RequestHelpers.cs:67-85",
+     "jellyfin@v12.4:Emby.Server.Implementations/Session/SessionManager.cs:1711-1714, 1733-1760",
+     "jellyfin-androidtv@v0.20.2:.../ui/startup/UserLoginViewModel.kt:84-90"
+    ]
+   },
+   {
+    "index": 9,
+    "verdict": "confirmed",
+    "correction": "Accurate. 'Administrators cannot have an empty password' holds for both ChangePassword and ResetPassword, because ResetPassword calls ChangePassword(string.Empty), and the startup wizard also rejects an empty password. The en-us.json string is at line 1360 (OptionHideUser). New users get IsHidden=true through CreateUserInternalAsync, which calls AddDefaultPermissions. Login is case-insensitive (NormalizedUsername == ToUpperInvariant).",
+    "evidence": [
+     "jellyfin@v12.4:Jellyfin.Server.Implementations/Users/DefaultAuthenticationProvider.cs:61-68",
+     "jellyfin@v12.4:Jellyfin.Server.Implementations/Users/UserManager.cs:419-441, 317-336, 154-166, 623-650",
+     "jellyfin@v12.4:MediaBrowser.Model/Dto/UserDto.cs:54-66; grep 'HasPassword\\s*=' finds no assignment in the server",
+     "jellyfin@v12.4:Jellyfin.Data/UserEntityExtensions.cs:187-191; MediaBrowser.Model/Users/UserPolicy.cs:18",
+     "jellyfin@v12.4:Jellyfin.Api/Controllers/UserController.cs:107-118, 602-639 (no [Authorize] on the class or GetPublicUsers)",
+     "jellyfin-web@v12.4:src/strings/en-us.json:1360",
+     "jellyfin@v12.4:Jellyfin.Api/Auth/DefaultAuthorizationPolicy/DefaultAuthorizationHandler.cs:66-85; DefaultAuthorizationRequirement.cs:14-16; Jellyfin.Server/Extensions/ApiServiceCollectionExtensions.cs:65-68",
+     "jellyfin@v12.4:Emby.Server.Implementations/Session/SessionManager.cs:1754-1760 (only use of MaxActiveSessions)"
+    ]
+   },
+   {
+    "index": 10,
+    "verdict": "confirmed",
+    "correction": "Accurate. GetUserImage has no [Authorize], while neighbouring endpoints do. It returns 400 when it has neither a userId nor a session, and 404 when there is no profile image. Quality is hard-coded to 90 with no size parameters; the legacy route accepts maxWidth and similar parameters but ignores them. The stock picker builds the URL on an API client with no token (jellyfin.createApi(server.address)), which confirms that no session is needed. The SDK's getUserImageUrl targets /UserImage.",
+    "evidence": [
+     "jellyfin@v12.4:Jellyfin.Api/Controllers/ImageController.cs:42-43, 1475-1526, 1554-1582",
+     "jellyfin@v12.4:Jellyfin.Server.Implementations/Users/UserManager.cs:463",
+     "jellyfin-androidtv@v0.20.2:.../auth/repository/AuthenticationRepository.kt:206-216; util/apiclient/JellyfinImage.kt:31-34",
+     "jellyfin-sdk-kotlin@v1.8.12:jellyfin-api/src/commonMain/kotlin-generated/org/jellyfin/sdk/api/operations/ImageApi.kt:2053-2065"
+    ]
+   },
+   {
+    "index": 11,
+    "verdict": "confirmed",
+    "correction": "Accurate. Details: #6091 was closed as 'Duplicate of #6092' (2026-12-18). #6092's comment in full: 'Closing as invalid - API's not part of the SDK cannot be used. We only implement new server features after they're released in the server+web.' Feature request #3509 ('PIN protection for users', open, enhancement) is the upstream tracking issue the PIN PRs referenced. #5506 also referenced open issue #3170 (Deep Link Support). Master (ffa613c, 2026-12-20) has the same switch code as v0.20.2 apart from #6090, and v0.20.2 (2026-12-07) is the newest release.",
+    "evidence": [
+     "gh api repos/jellyfin/jellyfin-androidtv/pulls/5506 (closed 2026-04-18T12:13:03Z, merged_at null) + issue comment by nielsvanvelzen citing the LLM policy",
+     "gh api repos/jellyfin/jellyfin-androidtv/pulls/6091 and /6092 (closed 2026-12-18, unmerged) + comments",
+     "gh api repos/jellyfin/jellyfin/pulls/18970 (state open, merged_at null)",
+     "gh api repos/jellyfin/jellyfin-androidtv/pulls/6090 (merged_at 2026-12-20T09:51:14Z); jellyfin-androidtv@master:app/src/main/java/org/jellyfin/androidtv/ui/InteractionTrackerViewModel.kt:6,109",
+     "gh api repos/jellyfin/jellyfin-androidtv/issues/3509, /4225, /1519, /1848, /2923",
+     "GraphQL jellyfin/jellyfin discussion 11194 'Quick switch between users' created 2024-03-21"
+    ]
+   },
+   {
+    "index": 12,
+    "verdict": "partly-wrong",
+    "correction": "Points 1, 3, 4 and 6 hold. Point 2's reasoning is off. Password logins hash the typed username, and the stock picker prefills the stored canonical name, so a re-login from the picker already reuses the same device ID. The server then logs out that profile's old row (DeviceId + UserId match). Orphaned rows actually come from Quick Connect logins, which use a new random-UUID device ID every time, and from typing a different capitalisation, since login is case-insensitive but the hash is not. Hashing the user ID for password logins would mainly make the token row match the live session's device ID; it is possible only when re-authenticating a profile whose ID is already known. Point 5 also needs a change: the stock code maps every ApiClientException, including timeouts, to 'sign-in required'. A fork must check for 401/403 specifically and show a connection error otherwise. The latency figure is unmeasured (correctly marked UNVERIFIED).",
+    "evidence": [
+     "jellyfin-androidtv@v0.20.2:.../auth/repository/AuthenticationRepository.kt:84 (forUser(username)); ui/startup/fragment/ServerFragment.kt:81-84 (ARG_USERNAME = user.name)",
+     "jellyfin@v12.4:Emby.Server.Implementations/Session/SessionManager.cs:1784-1813",
+     "jellyfin@v12.4:Jellyfin.Server.Implementations/Users/UserManager.cs:154-166 (case-insensitive lookup)",
+     "jellyfin-androidtv@v0.20.2:.../ui/startup/UserLoginViewModel.kt:87 (random UUID per Quick Connect attempt)",
+     "jellyfin-androidtv@v0.20.2:.../auth/repository/SessionRepository.kt:143-153; jellyfin-sdk-kotlin@v1.8.12:jellyfin-api/src/commonMain/kotlin/org/jellyfin/sdk/api/client/exception/TimeoutException.kt:6-9 (extends ApiClientException)"
+    ]
+   },
+   {
+    "index": 13,
+    "verdict": "partly-wrong",
+    "correction": "Mostly right. Two corrections: (1) 'a copied token works from anywhere' is overstated. The token is not tied to a device, but the per-request policy rejects non-LAN requests for users without EnableRemoteAccess. Remote access is on by default, so for a typical user the token does work from outside. (2) The revocation list omits that an admin password reset (ResetPassword=true) does not revoke tokens, so a reset is not a way to sign a profile out of the TVs; only a real password change, disabling, deletion or device deletion is. Also, the Dashboard \u2192 Devices rows carry the login-time device IDs (username hash or Quick Connect random hash), not the live-session IDs. Deleting the row still kills the token, because the next request gets 401, but Logout(Device) will not end the live in-memory session, since its device ID differs.",
+    "evidence": [
+     "jellyfin@v12.4:Jellyfin.Api/Auth/DefaultAuthorizationPolicy/DefaultAuthorizationHandler.cs:58-71",
+     "jellyfin@v12.4:MediaBrowser.Model/Users/UserPolicy.cs:66; Jellyfin.Data/UserEntityExtensions.cs:201 (EnableRemoteAccess default true)",
+     "jellyfin@v12.4:Jellyfin.Api/Controllers/UserController.cs:291-294 vs 311-315",
+     "jellyfin@v12.4:Emby.Server.Implementations/Session/SessionManager.cs:1836-1859; Jellyfin.Api/Controllers/DevicesController.cs:128-147",
+     "jellyfin-androidtv@v0.20.2:.../auth/repository/SessionRepository.kt:138 vs AuthenticationRepository.kt:84 and UserLoginViewModel.kt:87"
+    ]
+   }
+  ],
+  "missed": [
+   "Timeouts are misreported as 'sign-in required'. During a switch, setCurrentSession calls GET /Users/Me and catches ApiClientException, then destroys the session and returns false. TimeoutException is a subclass of ApiClientException, and authenticateToken turns false into RequireSignInState when the server version is supported. A slow or unreachable server therefore sends the user to the login screen, not a connection error. A fast switcher must tell timeouts apart from 401/403. Evidence: jellyfin-androidtv@v0.20.2:app/src/main/java/org/jellyfin/androidtv/auth/repository/SessionRepository.kt:143-153; AuthenticationRepository.kt:142-148; jellyfin-sdk-kotlin@v1.8.12:jellyfin-api/src/commonMain/kotlin/org/jellyfin/sdk/api/client/exception/TimeoutException.kt:6-9.",
+   "A failed switch still becomes 'last user'. setCurrentSession writes lastServerId and lastUserId before checking the server version or the token. With the default LAST_USER auto sign-in, the next cold start retries the broken profile first. Evidence: jellyfin-androidtv@v0.20.2:.../auth/repository/SessionRepository.kt:128-134, 169-175.",
+   "A second plaintext copy of the active token exists. Every successful switch writes it to SharedPreferences 'telemetry' (key server_token), together with the server's client-log URL, for ACRA crash uploads. destroyCurrentSession does not clear it. This file is not in the backup include lists. Evidence: jellyfin-androidtv@v0.20.2:.../auth/repository/SessionRepository.kt:155-158; preference/TelemetryPreferences.kt:9-19; telemetry/TelemetryService.kt:153-154; res/xml/backup_rules.xml.",
+   "An admin password reset (UpdateUserPassword with ResetPassword=true, which sets an empty password) does NOT revoke the user's tokens. Only the change-password branch calls RevokeUserTokens. Evidence: jellyfin@v12.4:Jellyfin.Api/Controllers/UserController.cs:291-294 vs 311-315; Jellyfin.Server.Implementations/Users/UserManager.cs:419-422.",
+   "Quick Connect skips the account checks at token issue. AuthenticateDirect does not call UserManager.AuthenticateUser, so the disabled, remote-access and parental-schedule checks are skipped. Only CanAccessDevice and MaxActiveSessions apply. Evidence: jellyfin@v12.4:Emby.Server.Implementations/Session/SessionManager.cs:1711-1760; QuickConnectManager.cs:154-161.",
+   "The server writes revoked tokens to its log in plaintext. SessionManager.Logout(Device) logs 'Logging out access token {0}' at Information level, which covers every re-login, password change and device deletion. Evidence: jellyfin@v12.4:Emby.Server.Implementations/Session/SessionManager.cs:1840.",
+   "The stock app can already give a stable picker order. AuthenticationSortBy.ALPHABETICAL sorts every card by name, so positions stop changing after each switch with no code change. Evidence: jellyfin-androidtv@v0.20.2:.../ui/startup/StartupViewModel.kt:36-42; auth/model/AuthenticationSortBy.kt.",
+   "AOSP appends '.xml' to sharedpref backup include paths, so the backup rules do work for every sharedpref they name except 'AuthenticationPreferences'. The token file is backed up; the auto-login settings are not. Evidence: aosp-mirror/platform_frameworks_base@android11-release:core/java/android/app/backup/FullBackup.java:543-547.",
+   "Master (ffa613c, 2026-12-20) does not change the switch path. The auth/ package, StartupActivity, MainToolbar, ServerFragment, StartupViewModel, MainActivity, SocketHandler and DeviceInfoExtensions are byte-identical to v0.20.2, both use SDK 1.8.12, and v0.20.2 is the newest release. A fork based on either behaves the same. Evidence: cmp/md5 diff of the shallow clones; gh api repos/jellyfin/jellyfin-androidtv/releases.",
+   "The Shield TV Pro 2019's Android version and whether Google backup is active on it are UNVERIFIED. This decides whether backup_content.xml (Android 11 and lower) or the data-extraction rules (Android 12+) apply, and whether the token file ever leaves the device."
+  ]
+ }
+}
