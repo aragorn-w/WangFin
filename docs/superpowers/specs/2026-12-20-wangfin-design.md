@@ -41,12 +41,13 @@ The quality bar is that "everything should run perfectly": WangFin must be smoot
 8. **WangFin name** (capital W and F) **and its own logo.** Direction "B": a bold W whose middle stroke shoots up into a shark fin. This is "B for now", provisional. **[Owner]**
 9. **It keeps pulling in official Jellyfin improvements.** Each new official release of the Android TV app is brought in regularly (by rebasing, §7.3), and the updated WangFin **goes onto the Shields automatically** with no per-release approval. **[Owner]**
 10. **It is smoother and more bug-free than the official app,** measured rather than claimed (see §8.8). **[Owner, the measures are Claude's call]**
+11. **Anything you start shows up in Continue Watching right away,** even if you exit a few seconds in. Example: shuffle lands on a good episode, and you back out by accident without knowing its season and episode number (§8.10). **[Owner]**
 
 ## 4. Non-goals
 
 - **Phones, iPad, laptop.** WangFin is TV-only. The owner plans custom forks of Swiftfin for phone and iPad **later, as a separate project**. **[Owner]** Because of that, the shared logic (recommendations, request handling) lives in a service those apps can reuse (§7.2), and the shuffle rule is written down precisely enough to port (§8.1).
 - **Sending anything upstream.** No pull requests, issues or bug reports go to the Jellyfin project. WangFin carries its own fixes. **[Owner]**
-- **Changing the Jellyfin server.** It stays the stock Docker image that Watchtower updates daily. No custom server build, and WangFin adds **no Jellyfin server plugins** (the ones already installed stay as they are). **[Claude's call]** Research showed that plugins load only if the server's internal interfaces still match. A daily unattended update can silently disable one, and the 10.11 → 12.0 jump required every plugin to be rebuilt.
+- **Changing the Jellyfin server.** It stays the stock Docker image that Watchtower updates daily. No custom server build, and WangFin adds **no Jellyfin server plugins** (the ones already installed stay as they are). **[Claude's call]** Server *settings* may change when the owner decides, as with the resume threshold in §8.10. Research showed that plugins load only if the server's internal interfaces still match. A daily unattended update can silently disable one, and the 10.11 → 12.0 jump required every plugin to be rebuilt.
 - **Shuffling across all shows at once.** The owner doesn't use it. Don't build it now.
 - **Distributing WangFin builds.** The source is public on GitHub (`aragorn-w/WangFin`) **[Owner]**, but built APKs are installed only on the owner's two Shields and are not published.
 
@@ -70,6 +71,7 @@ Detailed facts (hardware, addresses, accounts, schedules, settings) are in the l
   - It is updated automatically overnight when a new image appears, and the container is recreated.
   - The Shields reach it over plain HTTP at the server's static LAN address.
   - Quick Connect is on, and trickplay (scrubbing thumbnails) is generated at 320 px.
+  - The "minimum resume percentage" was changed from the default 5 to **0** on 2026-12-20 at the owner's request (§8.10). Its earlier configuration was backed up first.
   - It already runs some plugins, including Intro Skipper (media segments). WangFin adds none (§4).
 - **Seerr 3.5.2** (`seerr-team/seerr`, the successor to Jellyseerr), with one Radarr and one Sonarr.
   - There is no separate 4K server, so requests never choose 4K.
@@ -289,7 +291,7 @@ Three parts:
 
 **Known quirks to live with:**
 - `PlayCount` goes up on every playback start, even ones abandoned seconds in, which is why the weight doesn't use it.
-- Re-watching an already-played episode and abandoning it in the first ~5% doesn't update `LastPlayedDate`.
+- Re-watching an already-played episode updates `LastPlayedDate` only once a progress or stop report carries a position above 0. With the server's minimum resume percentage now 0 (§8.10), that means after the first progress report. Before the change it took the first 5%.
 - Marking a whole season "played" stamps today's date on every episode in it. The shuffle then treats them as just watched for a while.
 - On the shared admin profile, either person's viewing pushes an episode away for both. This is intended, since they watch together.
 
@@ -305,7 +307,7 @@ Home matches mockup B (`docs/superpowers/mockups/home-layout-b.png`; titles and 
 Everything on Home plays immediately. Nothing on Home needs a request.
 
 **Rows, in order:**
-1. **Continue watching** (upstream's resume row).
+1. **Continue watching** (upstream's resume row). With the §8.10 setting it includes anything started, and it gains the "Remove from Continue Watching" action.
 2. **Next up**: upstream's data, except that a show with an active WangFin shuffle shows the shuffle's next episode (§8.1).
 3. **Picked for you:** library titles the profile hasn't finished, ranked by the recommendation engine (§8.4).
 4. **Because you watched _X_:** one or two rows of library titles similar to things the profile recently finished.
@@ -439,7 +441,7 @@ The builder may improve on this, as long as it stays explainable, works for a pr
   - Its session switch isn't serialized the way session restore is.
   - Signing out doesn't clear the client's token.
   - Some row loads run on process-wide coroutines that outlive the screen.
-  - So WangFin's switch must: serialize switches; clear the client's credentials on sign-out or a failed switch; and cancel or discard every in-flight, user-bound request when the profile changes. Otherwise one profile's data could land on another's screen.
+  - So WangFin's switch must: serialize switches; clear the client's credentials on sign-out or a failed switch; and cancel or discard every in-flight, user-bound request when the profile changes, except pending playback reports, which are flushed under their own profile's token (§8.10). Otherwise one profile's data could land on another's screen.
   - Test this with rapid repeated switches and delayed server responses.
 - **Security hygiene:** upstream's backup rules include the token file `authentication_store.json` despite a comment saying they don't. WangFin overrides both backup resources in its own source set to exclude it from Android backups.
 - **Which profiles appear:** the ones signed in on that TV, except the test profile. Unused accounts on the server aren't signed in on WangFin, so they don't appear. [Claude's call]
@@ -623,6 +625,31 @@ The estimated upstream footprint is about 20–40 changed lines in 3–4 files.
    - problems an hour into a file, or in files it didn't sample.
    The owner's day-to-day use remains the final test. WangFin should make reporting easy (§11).
 
+### 8.10 Continue Watching catches everything **[Owner: the goal and the server-setting approach. Claude's call: the details]**
+
+**Why it fails today** (verified in `jellyfin@v12.4`, `UserDataManager.UpdatePlayState`):
+- The server zeroes any reported position below `MinResumePct` percent of the runtime. The default is 5, which is about the first minute of a 22-minute episode.
+- So an episode exited a few seconds in is saved as "not started" and never reaches Continue Watching, in any app.
+
+**The fix [Owner]:**
+- Set the server's `MinResumePct` to **0**, in the dashboard under Playback, Resume. A position above 0 is then always kept.
+- `MaxResumePct` (90) and `MinResumeDurationSeconds` (300) stay as they are.
+- This is a server setting, not a code change, so it works in every app: WangFin, the official app, and the phone, iPad and web clients. **Done 2026-12-20.**
+- **Side effect on very short items:** for anything shorter than `MinResumeDurationSeconds` (5 minutes), any progress now marks it *played* instead of being ignored. That covers short extras or specials, if the library has any. Lowering `MinResumeDurationSeconds` would avoid it; that's the owner's call.
+
+**What WangFin adds [Claude's call]:**
+- **Report progress early.** The server keeps a resume position only from progress and stop reports, not from the start report. So WangFin sends its first progress report within a couple of seconds of the first frame, and a stop report with the real position whenever the player closes (Back, Home, a new item).
+  - Send all playback reports **in order through a single queue**, across session changes too: replaying, moving to the next episode, or a stream change. So a session's stop report always lands before the next session's start, and no progress report is ever sent after its session's stop report.
+  - Each queued report carries the token of the profile that was watching and is sent with it, never with whatever profile the shared API client holds later.
+  - A profile switch (§8.5) **flushes** pending playback reports, with a short time limit, instead of cancelling them. They are the one exception to "cancel in-flight user-bound requests on a switch". Upstream's reporting helper sends them concurrently, so a delayed progress report could overwrite the final stop position, or revive a session that has already stopped.
+  - If the app process is killed abruptly, the last few seconds since the previous report can be lost. If it's killed before the *first* progress report has arrived, the episode may not appear at all. That's why the first report comes so early. Accept this small window.
+- **A "Remove from Continue Watching" action** on Continue Watching cards. Accidental two-second plays now show up too, in every app.
+  - It must clear only the resume position, without touching `LastPlayedDate` or `PlayCount`, which the shuffle depends on (§8.1).
+  - It goes through the same playback-report queue, after any pending reports for that item, so a late stop report can't bring the position back.
+  - The builder picks the server API call that does exactly that. Marking an item unplayed is **not** acceptable, because it also resets the play count and the last-played date.
+- **Effect on shuffle:** an *unplayed* episode already gets a `LastPlayedDate` when playback starts (§8.1). The new setting additionally stamps one when you briefly **re-watch** an already-played episode, so the shuffle pushes it back for a while. That is consistent with anti-recency, and the episode is still one press away in Continue Watching.
+- **Make sure it appears on Home:** upstream drops the resume row when it's empty, and refreshes only rows that already exist. So WangFin's Home composition (§8.2) must re-check Continue Watching when Home comes back from the player. Because the stop report is asynchronous, it re-checks again when the server's watch-data change notice (`UserDataChanged` over the websocket) arrives, and adds the row if it's missing. Otherwise a title started from an empty Continue Watching wouldn't appear until Home is rebuilt.
+
 ## 9. Data WangFin stores
 
 - **On each Shield:** upstream's stored profile tokens (excluded from backups, §8.5) and app settings.
@@ -638,7 +665,7 @@ The estimated upstream footprint is about 20–40 changed lines in 3–4 files.
 
 - **Authorize the build host for ADB on both Shields.** The owner accepts a prompt on each TV. Do it in one go when the owner is home, together with re-accepting the media server's key on the bedroom Shield. **[Owner agreed]**
 - **Install on the build host:** the Android SDK (platform 37, build-tools ≥ 36) and platform-tools (`adb`).
-- **Create the WangFin signing keystore** and back it up somewhere outside the build host. **The location is still the owner's to choose** (open question). Test restoring the backup **before the first install**, because the key can never change.
+- **Create the WangFin signing keystore** and back it up somewhere outside the build host. **The location is still the owner's to choose** (open question; the options are being discussed). Test restoring the backup **before the first install**, because the key can never change.
 - **Match each TV's app settings.** WangFin is a fresh install with upstream defaults; it can't read the official app's settings. Right after the first WangFin install on each Shield, and before any baseline testing, compare the official app's settings screens by hand, for example max bitrate (matters for the bedroom's 2.4 GHz Wi-Fi), audio output and passthrough, refresh-rate switching, subtitles and Next Up, and set WangFin the same way.
 - **Create the WangFin service container** on the media server with the two API keys in `.env` (coordinated with the media server's admin session, which follows the rules in §6).
 - **Sign each profile in to WangFin once on each TV,** using Quick Connect from the person's phone.
