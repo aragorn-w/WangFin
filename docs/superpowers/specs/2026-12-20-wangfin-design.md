@@ -99,7 +99,7 @@ Detailed facts (hardware, addresses, accounts, schedules, settings) are in the l
 - **Their addresses change** (DHCP), and the household router can't be configured, so no address reservation is possible.
 - Network debugging (adb) is used for installs. Each computer has to be approved once on each TV, by the owner with the remote.
 
-**Build host:** JDK 21 and Docker are installed. It has no Android SDK or adb yet. It already has a working Telegram notifier.
+**Build host:** a Java 21 *runtime* and Docker are installed. It has no JDK compiler (`javac`), Android SDK or adb yet; plan 1 installs them. It already has a working Telegram notifier.
 
 **The crash the owner hit:** a NullPointerException in `applyMediaSegments`. It happened on app **0.19.10** (October 2026), on the exact path upstream fixed in 0.20.2 (PRs #6026 and #6052). There's no evidence of it on 0.20.2.
 
@@ -130,7 +130,10 @@ Three parts:
 ### 7.1 The TV app (fork of `jellyfin/jellyfin-androidtv`)
 
 - **Base:** upstream **release tags** (`vX.Y.Z`, on the `release-X.Y.z` branches), never `master`. Upstream's README tells long-lived forks to do exactly this. Start from `v0.20.2`.
-- **Shape [Claude's call]:** WangFin is a short stack of commits on top of an upstream tag. Almost all WangFin code lives in **its own source set and package**: a `wangfin` product flavor or a trailing Gradle block adding `app/src/wangfin/{java,kotlin,res}`, plus optionally a plain module such as `:wangfin-core` for logic with no app dependencies.
+- **Shape [Claude's call]:** WangFin is a short stack of commits on top of an upstream tag. Almost all WangFin code lives in **its own files**:
+  - **Resources:** same-named overrides live in the release build type's source set, `app/src/release/res`, which outranks `main`. Upstream has no `src/release`, so no conflicts. Debug builds therefore stay unbranded, and they are never installed on a Shield.
+  - **Kotlin:** a WangFin-only package in new files under `app/src/main`, so it's in every variant and covered by unit tests. Optionally there's a plain module such as `:wangfin-core` for logic with no app dependencies.
+  - **Tooling:** `tools/wangfin`, the Python build, version and brand tools.
   - Upstream files get only **small hook edits**. The research identified these:
     - `settings.gradle.kts`
     - `app/build.gradle.kts` (flavor, applicationId, versionCode, resValue overrides)
@@ -237,7 +240,8 @@ Three parts:
 **Roll out to the bedroom Shield** in its next idle window, only after the living room passes. [Claude's call]
 - **No playback test in the bedroom.** Waking it would light the monitor and risk the aux speakers in a room where people sleep.
 - Install only when the bedroom Shield passes **the same idle checks as §8.9 step 1**, then confirm the installed version over adb, which doesn't wake it.
-- For the next 24 hours, watch for WangFin crash reports from the bedroom device. Two crashes, or any playback-error report, roll the bedroom back to the known-good build at its next idle moment and send a Telegram message.
+- While that 24-hour watch or a rollback is pending, the bedroom gets **no further upgrade**, because a newer install would replace the rollback point.
+- For the next 24 hours, watch for WangFin crash reports from the bedroom device. Two crashes, or any playback-error report, roll the bedroom back to the known-good build at its next idle moment and send a Telegram message. A single crash restarts the 24-hour watch, and the build becomes known-good there only after 24 clean hours.
 
 **Keep the last known-good APK per device** for rollback. Each Shield's known-good build is the last one that ran there without trouble: for the living room, one that passed the gate; for the bedroom, one that went 24 hours without crash or playback-error reports. A candidate never becomes a device's rollback target until it has earned that there. **[Claude's call]**
 
@@ -502,7 +506,16 @@ The estimated upstream footprint is about 20–40 changed lines in 3–4 files.
 
 ### 8.7 Branding **[Owner: name "WangFin", logo direction B "for now"]**
 
-- **App name:** "WangFin" (capital W and F) everywhere the app names itself. This covers the launcher label and the 17 English strings that say "Jellyfin", such as "Welcome to Jellyfin!" and the "Search Jellyfin" hint in Android TV search.
+- **App name:** "WangFin" (capital W and F) everywhere the app names itself.
+  - Of the 17 English strings that say "Jellyfin", 9 name the app itself and are overridden. Examples are "Welcome to Jellyfin!" and the "Search Jellyfin" hint in Android TV search; the list is in plan 1.
+  - The rest name the Jellyfin *server* or other Jellyfin apps, so they stay as they are.
+  - The `values-en-rGB` translations of the overridden strings are overridden too.
+  - Some names are hard-coded in Kotlin rather than in resources. Plan 3 changes them through hooks:
+    - the startup caption `jellyfin-androidtv <version>`;
+    - the "Jellyfin app version" heading and caption in Settings;
+    - the client name `Jellyfin for Android TV` that the app reports to the server;
+    - the app and repository identifiers in crash reports and device-profile reports.
+  - Settings also uses `ic_jellyfin` as the app's own icon (About), so WangFin overrides it with the WangFin mark.
   - Translations are out of scope [Claude's call]. English only.
 - **Logo:** direction B, a bold W whose middle stroke shoots up into a teal-to-blue shark fin on a deep-ocean background. It is drawn as:
   - the adaptive launcher icon (with a monochrome layer),
@@ -515,7 +528,7 @@ The estimated upstream footprint is about 20–40 changed lines in 3–4 files.
 - **Jellyfin's branding policy** (updated 2026-12-20):
   - It discourages third-party names containing "fin" (it doesn't forbid them).
   - It asks for a logo that isn't Jellyfin's shape; direction B is a new shape.
-  - It allows the Jellyfin logo "as an indication of interoperability", so the small Jellyfin icon that marks the server connection may stay.
+  - It allows the Jellyfin logo "as an indication of interoperability". WangFin still overrides `ic_jellyfin`, because the same resource is also the app's own About icon.
   - Builds aren't distributed, but the source is public, so the name is visible on GitHub. The owner chose it knowing the policy discourages (doesn't forbid) such names.
 - **Android TV home-screen channels:** WangFin publishes its own. Turn off the official app's channels (its own setting) so the Shield's home screen doesn't show duplicate rows. Keep the official app installed as the fallback. [Claude's call]
 
@@ -606,11 +619,13 @@ The estimated upstream footprint is about 20–40 changed lines in 3–4 files.
      - This is an exception to "admin keys only on the media server", chosen so the gate doesn't depend on the WangFin service. [Claude's call]
    - **Secrets in logs:** logcat from transcoded sessions contains access tokens (`ApiKey=` in stream URLs). Redact them before storing logs, and keep the gate's log archive private.
 5. **The very first install** has no earlier WangFin build to compare against. [Claude's call]
+   - Before this gate exists (plan 6), WangFin is installed by hand (plan 1): the owner checks playback, and a downgrade or rollback is proven there.
+   - The first *gate* run then follows this step.
    - It happens during the day, with the owner at home.
    - The suite runs with the official app on the same Shield as the reference for **playback**: first frame, errors and play method.
    - The **seek checks** can't be compared with the official app, which only commits a scrub when you press OK. They're judged on their own terms: a tap lands within ±1 s of its 5 s target, and a hold-scrub lands within ±1 s of where the marker stopped. The same absolute rule applies on every later night.
    - The owner tries it out before anything is automatic.
-   - If it fails, WangFin is simply uninstalled; the official app is still there.
+   - If it fails, WangFin goes back to the last hand-installed build, using the rollback route proven in plan 1. It is never uninstalled, which would erase its profiles and settings. The official app stays there as the fallback either way.
    - This first run also confirms that the TV stays off and silent, and proves that a downgrade works (step 6).
 6. **Installing and rolling back:**
    - Keep every deployed APK and its sha256 on the build host.
@@ -658,7 +673,7 @@ The estimated upstream footprint is about 20–40 changed lines in 3–4 files.
 - **Secrets:**
   - The service's Jellyfin and Seerr API keys live only in the media server's untracked `.env`.
   - The gate's own Jellyfin API key lives on the build host (§8.9).
-  - The WangFin signing keystore lives on the build host outside the repository (e.g. `~/.local/share/wangfin/`, 0600). Its passwords are stored with `systemd-creds`, so the unattended timer can read them.
+  - The WangFin signing keystore lives on the build host outside the repository (e.g. `~/.local/share/wangfin/`, 0600). Its passwords are in a `0600` file next to it (`signing.env`), so the unattended timer can read them. systemd 255 on the build host has no per-user `systemd-creds`.
   - None of these go in any repository or on a Shield.
 
 ## 10. Setup outside the code
@@ -686,6 +701,10 @@ The estimated upstream footprint is about 20–40 changed lines in 3–4 files.
 - **The bedroom's 2.4 GHz Wi-Fi** limits bitrate. 4K HDR files may need server transcoding there. That is existing behavior, not WangFin's.
 - **The few AV1 files:** the Shield has no AV1 hardware decoding, and the media server's GPU can't decode AV1 either. They may play poorly. That is existing behavior; the gate will surface it.
 - **Watch-data quirks** affect shuffle and recommendations (§8.1).
+- **Rollbacks across data changes:** rolling back to an older build is safe only if the newer build didn't migrate on-device data to a format the older one rejects. Upstream's sign-in store, for example, refuses unknown schema versions, so profiles would need signing in again.
+  - The pipeline (plan 6) checks each upstream update for such changes: a version bump in `AuthenticationStore`, or new database or preference migrations. When it finds one, it holds the update and asks the owner on Telegram before installing.
+  - Recovery after such a rollback is signing in again with Quick Connect.
+- **A rollback point can silently fail to exist:** if downgrades are refused and Android didn't enable a rollback for an upgrade, that device has no way back. The pipeline then stops upgrading that device and alerts the owner. Recovery is a reinstall, which loses WangFin's on-device data (sign-ins and settings).
 - **Back up the server's configuration** before WangFin starts writing per-profile state there (§9). That's not WangFin's job, but WangFin depends on it.
 - **GPL-2.0:** the public repository distributes the source, so it stays GPL-2.0 with upstream's `LICENSE`, and modified upstream files are marked (§7.1). Built APKs are not published. Code may be borrowed only from GPL-2.0 or MIT projects. Wholphin's Suggestions row is GPL-2.0, and Seerr's API spec and SuggestArr are MIT. GPL-3.0 and AGPL projects are ideas only.
 - **Upstream defects found by static review** (Codex, 2026-12-20). Not verified on a device. Fix them as WangFin patches if they bite, especially since playback errors are the top anti-goal:
